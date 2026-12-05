@@ -29,6 +29,24 @@ use crate::{
     },
 };
 
+/// A noncharacter, which text never carries, that `tokenize` splits at and drops: put inside a spelled
+/// special token, it keeps the tokenizer from matching the token without changing the text.
+const TEXT_BREAK: char = '\u{FDD0}';
+
+fn break_special_tokens(
+    text: &str,
+    special_token_texts: &[String],
+) -> String {
+    let mut text = text.replace(TEXT_BREAK, "");
+    for special in special_token_texts {
+        if text.contains(special.as_str()) {
+            let split = special.chars().next().map_or(0, char::len_utf8);
+            text = text.replace(special.as_str(), &format!("{}{TEXT_BREAK}{}", &special[..split], &special[split..]));
+        }
+    }
+    text
+}
+
 pub struct HanashiEncodingImpl {
     capabilities: ChatModelCapabilities,
     config: HanashiResolvedConfig,
@@ -36,6 +54,8 @@ pub struct HanashiEncodingImpl {
     parser: TokenStreamParser,
     framing_tokens: HashSet<String>,
     pending_framing_tokens: Vec<Token>,
+    /// The tokenizer's special tokens, longest first, that a message's text may spell.
+    special_token_texts: Vec<String>,
     renderer: Renderer,
     validator: Validator,
 
@@ -63,6 +83,14 @@ impl HanashiEncodingImpl {
         let framing_tokens = resolved_config.parsing.framing_config().tokens.into_iter().collect();
         let renderer = Renderer::new(resolved_config.rendering.clone());
         let validator = Validator::new(resolved_config.ordering.clone());
+        let mut special_token_texts: Vec<String> = tokenizer
+            .get_added_tokens_decoder()
+            .into_values()
+            .filter(|token| token.special && token.content.chars().count() > 1)
+            .map(|token| token.content)
+            .collect();
+        special_token_texts.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        special_token_texts.dedup();
         Ok(Self {
             capabilities: config.capabilities()?,
             config: resolved_config,
@@ -70,6 +98,7 @@ impl HanashiEncodingImpl {
             parser,
             framing_tokens,
             pending_framing_tokens: Vec::new(),
+            special_token_texts,
             renderer,
             validator,
             state: State::default(),
@@ -113,10 +142,10 @@ impl EncodingTrait for HanashiEncodingImpl {
         self.state.messages.extend(messages.clone());
 
         let text = self.render_messages(&messages, true)?;
-        let text_encoding = self.tokenizer.encode(text, false).map_err(|_| Error::UnableToEncodeText)?;
-        tracing::debug!("Encoded tokens: {:?}", text_encoding.get_ids());
+        let token_ids = self.tokenize(&text)?;
+        tracing::debug!("Encoded tokens: {:?}", token_ids);
         let has_preamble = self.config.rendering.jinja.preamble_control_key.is_some();
-        for token_id in text_encoding.get_ids() {
+        for token_id in &token_ids {
             let token = self.resolve_token(*token_id, true)?;
             if has_preamble {
                 self.push_token_to_parser(&token, true)?;
@@ -203,15 +232,48 @@ impl HanashiEncodingImpl {
     ) -> Result<String, Error> {
         let bos_token = self.config.tokens.bos_token_id.and_then(|token_id| self.resolve_token(token_id, false).ok());
         let eos_token = self.config.tokens.eos_token_id.and_then(|token_id| self.resolve_token(token_id, false).ok());
-        Ok(self.renderer.render(messages, add_preamble, bos_token, eos_token, None)?)
+        let messages: Vec<_> = messages.iter().map(|message| self.special_tokens_as_text(message)).collect();
+        Ok(self.renderer.render(&messages, add_preamble, bos_token, eos_token, None)?)
     }
 
+    /// Break the special tokens that a request's text spells, so that tokenizing the rendered prompt
+    /// keeps them text instead of control tokens. A spelled `<|im_end|>` would otherwise end the turn,
+    /// a `<tool_call>` open a call, and an `<|image_pad|>` fail the request for want of an image.
+    /// Assistant messages are left as they are: they echo what the model sampled, special tokens included.
+    fn special_tokens_as_text(
+        &self,
+        message: &ChatMessage,
+    ) -> ChatMessage {
+        let mut message = message.clone();
+        if matches!(message.role, ChatRole::Assistant {}) {
+            return message;
+        }
+        for block in &mut message.content {
+            match block {
+                ChatContentBlock::Text {
+                    value,
+                } => *value = break_special_tokens(value, &self.special_token_texts),
+                ChatContentBlock::ToolCallResult {
+                    value,
+                    ..
+                } => value.json = break_special_tokens(&value.json, &self.special_token_texts),
+                _ => {},
+            }
+        }
+        message
+    }
+
+    /// Tokenize text, each run between `TEXT_BREAK`s on its own; the breaks themselves produce no tokens.
     pub fn tokenize(
         &self,
         text: &str,
     ) -> Result<Vec<TokenId>, Error> {
-        let encoding = self.tokenizer.encode(text, false).map_err(|_| Error::UnableToEncodeText)?;
-        Ok(encoding.get_ids().to_vec())
+        let mut token_ids = Vec::new();
+        for run in text.split(TEXT_BREAK).filter(|run| !run.is_empty()) {
+            let encoding = self.tokenizer.encode(run, false).map_err(|_| Error::UnableToEncodeText)?;
+            token_ids.extend_from_slice(encoding.get_ids());
+        }
+        Ok(token_ids)
     }
 
     fn push_token_to_parser(

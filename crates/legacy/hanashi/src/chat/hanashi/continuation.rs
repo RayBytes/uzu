@@ -4,7 +4,24 @@ use shoji::types::{
 };
 use token_stream_parser::{Parser as _, reduction::ReductionParserSection, token_stream::TokenStreamParser};
 
-use super::{Error, HanashiEncodingImpl, config::HanashiConfig};
+use super::{Error, HanashiEncodingImpl, TEXT_BREAK, config::HanashiConfig};
+
+/// The byte offset in `text` of the byte offset `offset` in `text` without its `TEXT_BREAK`s.
+fn broken_offset(
+    text: &str,
+    offset: usize,
+) -> usize {
+    let mut unbroken = 0;
+    for (index, character) in text.char_indices() {
+        if unbroken == offset {
+            return index;
+        }
+        if character != TEXT_BREAK {
+            unbroken += character.len_utf8();
+        }
+    }
+    text.len()
+}
 
 impl HanashiEncodingImpl {
     /// Append a rendered continuation without replacing any sampled prefix token IDs.
@@ -137,8 +154,13 @@ impl HanashiEncodingImpl {
             }
         }
         // A normalizing tokenizer or a template without the corresponding completed
-        // message cannot supply a safe byte boundary for splicing.
-        Ok(end.filter(|&end| decoded == text && text[end..].chars().all(char::is_whitespace)))
+        // message cannot supply a safe byte boundary for splicing. `TEXT_BREAK`s produce
+        // no tokens: compare without them, and map the boundary back into `text`.
+        let Some(end) = end.filter(|_| decoded == text.replace(TEXT_BREAK, "")) else {
+            return Ok(None);
+        };
+        let end = broken_offset(text, end);
+        Ok(Some(end).filter(|&end| text[end..].chars().all(char::is_whitespace)))
     }
 
     /// A closed root group, not merely a completed section inside an open message.
