@@ -9,7 +9,9 @@ pub struct GenerationConfig {
     pub top_k: Option<u32>,
     pub top_p: Option<f32>,
     pub min_p: Option<f32>,
-    pub banned_tokens: Option<Unsupported>,
+    /// Tokens the sampler never selects, such as a pretraining document end that a chat model can emit
+    /// partway through a long reply while only its turn end should end the reply.
+    pub banned_tokens: Option<Box<[u64]>>,
     pub repetition_penalty: Option<f32>,
     pub presence_penalty: Option<Unsupported>,
     pub frequency_penalty: Option<Unsupported>,

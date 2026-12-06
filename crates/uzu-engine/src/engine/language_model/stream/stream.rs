@@ -505,18 +505,21 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             None
         };
 
-        let bitmask = if let Some(grammar) = self.options.grammar.as_mut() {
+        let banned_tokens = self.model.generation_config().banned_tokens.as_deref().unwrap_or_default();
+        let bitmask = if self.options.grammar.is_some() || !banned_tokens.is_empty() {
             let mut bitmask = command_buffer
                 .allocate_constant(
                     self.model.vocab_size.div_ceil(DataType::U32.size_in_bits()) * DataType::U32.size_in_bytes(),
                 )
                 .map_err(LanguageModelStreamError::Backend)?;
 
-            if grammar.next_bitmask(bitmask.as_slice_mut()) {
-                Some(bitmask)
-            } else {
-                None
+            let constrained =
+                self.options.grammar.as_mut().is_some_and(|grammar| grammar.next_bitmask(bitmask.as_slice_mut()));
+            if !constrained {
+                bitmask.as_slice_mut().fill(u32::MAX);
             }
+            ban_tokens(bitmask.as_slice_mut(), banned_tokens, self.model.vocab_size);
+            (constrained || !banned_tokens.is_empty()).then_some(bitmask)
         } else {
             None
         };
@@ -824,7 +827,8 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 .await?;
         }
 
-        let bitmask = if let Some(grammar) = self.options.grammar.as_mut() {
+        let banned_tokens = self.model.generation_config().banned_tokens.as_deref().unwrap_or_default();
+        let bitmask = if self.options.grammar.is_some() || !banned_tokens.is_empty() {
             let mut bitmask = command_buffer
                 .allocate_constant(
                     self.model.vocab_size.div_ceil(DataType::U32.size_in_bits())
@@ -833,30 +837,43 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
                 )
                 .map_err(LanguageModelStreamError::Backend)?;
 
-            let was_filled = if batch_dim.nodes().is_some() {
-                if trie_cpu.is_none()
-                    && let Some(speculator_pendings) = speculator_pendings.take()
-                {
-                    let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for speculator");
-                    for pending in speculator_pendings {
-                        wait(pending, self.options.timestamps.as_ref())
-                            .await
-                            .map_err(LanguageModelStreamError::Backend)?;
+            let was_filled = if let Some(grammar) = self.options.grammar.as_mut() {
+                if batch_dim.nodes().is_some() {
+                    if trie_cpu.is_none()
+                        && let Some(speculator_pendings) = speculator_pendings.take()
+                    {
+                        let wait_span = CpuSpan::start(self.options.timestamps.as_ref(), "wait for speculator");
+                        for pending in speculator_pendings {
+                            wait(pending, self.options.timestamps.as_ref())
+                                .await
+                                .map_err(LanguageModelStreamError::Backend)?;
+                        }
+                        drop(wait_span);
+
+                        let _copyout_span = CpuSpan::start(self.options.timestamps.as_ref(), "copyout trie");
+                        trie_cpu = Some(copyout_trie(&*self.model.engine.context, &batch_dim, &token_ids).await?);
                     }
-                    drop(wait_span);
+                    let (trie_nodes, trie_tokens) = trie_cpu.as_ref().unwrap();
+                    let trie_tokens = trie_tokens.iter().map(|&t| t as u64).collect::<Box<[_]>>();
 
-                    let _copyout_span = CpuSpan::start(self.options.timestamps.as_ref(), "copyout trie");
-                    trie_cpu = Some(copyout_trie(&*self.model.engine.context, &batch_dim, &token_ids).await?);
+                    trie::fill_bitmasks(
+                        trie_nodes,
+                        &trie_tokens,
+                        bitmask.as_slice_mut(),
+                        self.model.vocab_size,
+                        grammar,
+                    )
+                } else {
+                    grammar.next_bitmask(bitmask.as_slice_mut())
                 }
-                let (trie_nodes, trie_tokens) = trie_cpu.as_ref().unwrap();
-                let trie_tokens = trie_tokens.iter().map(|&t| t as u64).collect::<Box<[_]>>();
-
-                trie::fill_bitmasks(trie_nodes, &trie_tokens, bitmask.as_slice_mut(), self.model.vocab_size, grammar)
             } else {
-                grammar.next_bitmask(bitmask.as_slice_mut())
+                false
             };
-
-            was_filled.then_some(bitmask)
+            if !was_filled {
+                bitmask.as_slice_mut().fill(u32::MAX);
+            }
+            ban_tokens(bitmask.as_slice_mut(), banned_tokens, self.model.vocab_size);
+            (was_filled || !banned_tokens.is_empty()).then_some(bitmask)
         } else {
             None
         };
@@ -1336,3 +1353,23 @@ impl<'a, B: Backend> Drop for LanguageModelStream<'a, B> {
         }
     }
 }
+
+/// Disallow `banned_tokens` in every row of `bitmasks`, in which a set bit allows a token.
+fn ban_tokens(
+    bitmasks: &mut [u32],
+    banned_tokens: &[u64],
+    vocab_size: usize,
+) {
+    if banned_tokens.is_empty() {
+        return;
+    }
+    for bitmask in bitmasks.chunks_exact_mut(vocab_size.div_ceil(u32::BITS as usize)) {
+        for &token in banned_tokens.iter().filter(|&&token| (token as usize) < vocab_size) {
+            bitmask[token as usize / u32::BITS as usize] &= !(1 << (token as usize % u32::BITS as usize));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../unit/engine/language_model/stream/ban_tokens_test.rs"]
+mod ban_tokens_test;
