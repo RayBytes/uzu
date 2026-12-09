@@ -9,6 +9,7 @@ mod attention;
 mod attention_residual;
 mod confidence_head;
 mod convolution;
+mod dflash2_selector;
 mod embedding;
 mod gated_act_mul;
 mod gated_residual;

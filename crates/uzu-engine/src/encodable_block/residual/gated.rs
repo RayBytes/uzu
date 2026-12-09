@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput, encode_pre_norm};
+use super::{ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput, capture_copy, encode_pre_norm};
 use crate::{
     backends::common::{
         Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
@@ -198,6 +198,7 @@ impl<B: Backend> GatedResidualConnection<B> {
         stream: B::ScratchBuffer,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
+        input_capture: Option<&mut Option<B::ScratchBuffer>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         sublayer_body: impl FnOnce(
             SublayerInput<B>,
@@ -205,6 +206,13 @@ impl<B: Backend> GatedResidualConnection<B> {
         ) -> Result<B::ScratchBuffer, E>,
     ) -> Result<B::ScratchBuffer, E> {
         let (normalized, mixed) = self.reader.encode(&stream, 0, row_count, command_buffer)?;
+        if let Some(slot) = input_capture {
+            // A mix that the reader rotates for its sublayer's quantized input is not in the stream's basis.
+            if self.reader.rht_signs.is_some() {
+                return Err(ResidualEncodeError::UnsupportedInputCapture("A gated residual with a rotated mix").into());
+            }
+            *slot = Some(capture_copy(&mixed, command_buffer)?);
+        }
         let injection_logits =
             self.injection.encode(normalized, row_count, command_buffer).map_err(ResidualEncodeError::LinearEncode)?;
 

@@ -19,6 +19,7 @@ use crate::{
     },
     config::{
         AnyDraftAdapterConfig,
+        dflash::TargetHiddenReduction,
         speculator::{AnySpeculatorConfig, dflash::DFlashSpeculatorConfig},
     },
     data_type::DataType,
@@ -26,8 +27,13 @@ use crate::{
         batch_topology::BatchTopology,
         confidence_head::{ConfidenceHead, ConfidenceHeadError},
         dflash::{DFlash, DFlashEncodeError, DFlashNewError, DFlashOutput},
+        dflash2_selector::{
+            DFlash2Selector, DFlash2SelectorEncodeError, DFlash2SelectorNewError, DFlash2SelectorTreeShape,
+            SelectorSampling, SelectorTreeOutputs,
+        },
         embedding::Embedding,
         sampling::{PRng, Sampling, SamplingMethod},
+        transformer::HiddenFeatureCapture,
         weaver::{EncodedWeaverTree, Weaver, WeaverCandidates, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
     },
     safetensors::{ParameterLoader, ParameterLoaderError},
@@ -42,6 +48,8 @@ pub enum DFlashTreeError<B: Backend> {
     DFlash(#[from] DFlashEncodeError<B>),
     #[error("Weaver error: {0}")]
     Weaver(#[from] WeaverEncodeError<B>),
+    #[error("DFlash2 selector error: {0}")]
+    Selector(#[from] DFlash2SelectorEncodeError<B>),
     #[error("invalid tree shape: {0}")]
     InvalidTreeShape(String),
 }
@@ -62,6 +70,8 @@ pub enum DFlashSpeculatorLoadError<B: Backend> {
     DFlash(#[from] DFlashNewError<B>),
     #[error("Weaver error: {0}")]
     Weaver(#[from] WeaverNewError<B>),
+    #[error("DFlash2 selector error: {0}")]
+    Selector(#[from] DFlash2SelectorNewError<B>),
     #[error("confidence head error: {0}")]
     ConfidenceHead(#[from] ConfidenceHeadError<B>),
 }
@@ -76,6 +86,12 @@ pub enum DFlashTfmTreeConstructionMethod {
         expand_width: u32,
         #[serde(default = "default_prune_sigma")]
         prune_sigma: Option<f32>,
+    },
+    /// A best-first tree over the DFlash2 selector's lattice of each lookahead row's top `candidates` tokens, at
+    /// most `max_children` children a node.
+    Selector {
+        candidates: u32,
+        max_children: u32,
     },
 }
 
@@ -130,12 +146,14 @@ enum ProposalSource<B: Backend> {
         tree_slot_count: u32,
         frontier_capacity: u32,
     },
+    Selector,
 }
 
 pub struct DFlashTfmSpeculator<B: Backend> {
     context: Arc<B::Context>,
     dflash: DFlash<B>,
     weaver: Option<Weaver<B>>,
+    selector: Option<DFlash2Selector<B>>,
     confidence_head: Option<ConfidenceHead<B>>,
     sampling: Sampling<B>,
     linearize_chain: [<B::Kernels as Kernels>::LinearizeChainKernel; 2],
@@ -150,8 +168,12 @@ pub struct ResolvedDFlashTfmSpeculator {
 }
 
 impl ResolvedDFlashTfmSpeculator {
-    pub fn hidden_feature_indices(&self) -> &[u32] {
-        &self.config.draft_config.target_layer_ids
+    pub fn hidden_feature_capture(&self) -> HiddenFeatureCapture<'_> {
+        let draft_config = &self.config.draft_config;
+        HiddenFeatureCapture {
+            layer_indices: &draft_config.target_layer_ids,
+            reduction: draft_config.target_hidden_reduction.clone().unwrap_or(TargetHiddenReduction::StreamMean),
+        }
     }
 
     pub fn tree_budget(&self) -> u32 {
@@ -227,7 +249,25 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 .await?,
             ),
             Some(AnyDraftAdapterConfig::DSparkConfig(_)) => todo!("DSpark adapter"),
-            None => None,
+            Some(AnyDraftAdapterConfig::DFlash2SelectorConfig(_)) | None => None,
+        };
+        let selector = match &config.adapter_config {
+            Some(AnyDraftAdapterConfig::DFlash2SelectorConfig(selector_config)) => {
+                if target_embedding.readout_input_hadamard_factors().is_some() {
+                    todo!("DFlash2 selector over a draft whose output rows are Hadamard-rotated");
+                }
+                Some(
+                    DFlash2Selector::new(
+                        selector_config,
+                        config.draft_config.model_dim,
+                        draft_vocab_size,
+                        &speculator_tree.subtree("adapter"),
+                        &*context,
+                    )
+                    .await?,
+                )
+            },
+            _ => None,
         };
         let confidence_head = match &config.confidence_head_config {
             Some(head_config) => Some(
@@ -264,6 +304,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             context,
             dflash,
             weaver,
+            selector,
             confidence_head,
             sampling,
             linearize_chain,
@@ -367,9 +408,39 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     )));
                 }
             },
+            DFlashTfmTreeConstructionMethod::Selector {
+                ..
+            } => {
+                assert!(
+                    self.selector.is_some(),
+                    "selector tree construction requires a speculator with selector weights"
+                );
+                DFlash2Selector::<B>::validate_shape(&Self::selector_shape(shape, dflash_depth), block_size - 1)
+                    .map_err(DFlashTreeError::InvalidTreeShape)?;
+            },
         }
 
         Ok(dflash_depth)
+    }
+
+    fn selector_shape(
+        shape: &DFlashTfmTreeShape,
+        dflash_depth: u32,
+    ) -> DFlash2SelectorTreeShape {
+        let DFlashTfmTreeConstructionMethod::Selector {
+            candidates,
+            max_children,
+        } = shape.construction_method
+        else {
+            unreachable!("only selector shapes have a selector tree shape");
+        };
+        DFlash2SelectorTreeShape {
+            rows: dflash_depth - 1,
+            budget: shape.tree_budget,
+            max_depth: shape.max_tree_depth,
+            candidates,
+            max_children,
+        }
     }
 
     /// Encodes the draft that [`Self::propose_tree`] builds a tree of `shape` from.
@@ -498,6 +569,9 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     frontier_capacity,
                 }
             },
+            DFlashTfmTreeConstructionMethod::Selector {
+                ..
+            } => ProposalSource::Selector,
         };
 
         Ok(source)
@@ -585,6 +659,36 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     root_position,
                     command_buffer,
                 );
+            },
+            ProposalSource::Selector => {
+                let selector = self
+                    .selector
+                    .as_ref()
+                    .expect("selector tree construction requires a speculator with selector weights");
+                let sampling = match sampling_method {
+                    SamplingMethod::Greedy => SelectorSampling::Greedy,
+                    SamplingMethod::Stochastic {
+                        temperature,
+                        ..
+                    } => SelectorSampling::Stochastic {
+                        noise_scale: temperature.unwrap_or(1.0),
+                    },
+                };
+                selector.encode_tree(
+                    &draft.dflash_output.draft_hidden,
+                    &draft.dflash_output.logits,
+                    target_output_token,
+                    &Self::selector_shape(&shape, draft.dflash_depth),
+                    &sampling,
+                    prng_seed,
+                    root_position,
+                    SelectorTreeOutputs {
+                        nodes: &mut nodes,
+                        token_ids: &mut token_ids,
+                        seeds: seeds.as_mut(),
+                    },
+                    command_buffer,
+                )?;
             },
         }
 

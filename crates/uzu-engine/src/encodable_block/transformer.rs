@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding},
-    config::transformer::TransformerConfig,
+    config::{dflash::TargetHiddenReduction, transformer::TransformerConfig},
     data_type::DataType,
     encodable_block::{
         batch_topology::BatchTopology,
@@ -360,6 +360,8 @@ pub enum TransformerNewError<B: Backend> {
     UnappliedReadoutRht,
     #[error("Hidden features are not supported with block attention residuals")]
     HiddenFeaturesUnsupportedByBlockAttention,
+    #[error("A next-layer mix capture needs a cache step after the captured layer, not a readout step")]
+    NextLayerMixInReadout,
     #[error("Layer schedule error: {0}")]
     Schedule(#[from] ScheduleError),
     #[error("Block attention residuals support only one loop")]
@@ -376,10 +378,27 @@ pub enum TransformerEncodeError<B: Backend> {
     Residual(#[from] ResidualEncodeError<B>),
 }
 
+/// The target rows a speculator's draft reads: one row per layer id, reduced from the residual streams as it says.
+#[derive(Debug, Clone)]
+pub struct HiddenFeatureCapture<'a> {
+    pub layer_indices: &'a [u32],
+    pub reduction: TargetHiddenReduction,
+}
+
+/// Where a captured row comes from, relative to the scheduled step that captures it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturePoint {
+    /// After the step: the residual head's reduction of the streams the step's layer writes.
+    StepOutput,
+    /// The row the step's mixer reads: the mix of the streams the previous step wrote (`NextLayerMix`).
+    StepMixerInput,
+}
+
 pub struct Transformer<B: Backend> {
     /// referenced by [`LayerId`]s.
     layers: Box<[TransformerLayer<B>]>,
     schedule: LayerSchedule,
+    capture_point: CapturePoint,
     output_norm: Option<Normalization<B>>,
     model_dim: u32,
     residual_head: ResidualHead<B>,
@@ -391,10 +410,25 @@ impl<B: Backend> Transformer<B> {
         output_data_type: DataType,
         output_norm_hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
         transformer_config: &TransformerConfig,
-        hidden_feature_layer_indices: Option<&[u32]>,
+        hidden_feature_capture: Option<HiddenFeatureCapture<'_>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, TransformerNewError<B>> {
+        // A layer's next-layer mix is the row the next step's mixer reads, so the schedule captures it there.
+        let (capture_point, capture_steps) = match hidden_feature_capture {
+            Some(HiddenFeatureCapture {
+                layer_indices,
+                reduction: TargetHiddenReduction::NextLayerMix,
+            }) => {
+                (CapturePoint::StepMixerInput, Some(layer_indices.iter().map(|index| index + 1).collect::<Box<[_]>>()))
+            },
+            Some(HiddenFeatureCapture {
+                layer_indices,
+                reduction: TargetHiddenReduction::StreamMean,
+            }) => (CapturePoint::StepOutput, Some(layer_indices.into())),
+            None => (CapturePoint::StepOutput, None),
+        };
+        let hidden_feature_layer_indices = capture_steps.as_deref();
         let residual_config = transformer_config.residual_config.clone();
 
         let num_layers = transformer_config.layer_configs.len() as u32;
@@ -443,6 +477,9 @@ impl<B: Backend> Transformer<B> {
         };
 
         let schedule = LayerSchedule::new(transformer_config, hidden_feature_layer_indices)?;
+        if capture_point == CapturePoint::StepMixerInput && schedule.has_readout_hiddens {
+            return Err(TransformerNewError::NextLayerMixInReadout);
+        }
 
         if schedule.cache_steps.iter().filter(|step| step.loop_action == Some(LoopAction::Start)).count() > 1 {
             return Err(TransformerNewError::MultipleLoops);
@@ -465,6 +502,7 @@ impl<B: Backend> Transformer<B> {
         Ok(Self {
             layers: layers.into_boxed_slice(),
             schedule,
+            capture_point,
             output_norm,
             model_dim: transformer_config.model_dim,
             residual_head,
@@ -625,9 +663,20 @@ impl<B: Backend> Transformer<B> {
             });
 
             let layer = &self.layers[step.layer.0 as usize];
-            stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
+            let captures_mixer_input = step.captures_hidden && self.capture_point == CapturePoint::StepMixerInput;
+            let mut mixer_input = None;
+            stream = layer.encode_capturing_mixer_input(
+                stream,
+                per_layer_inputs,
+                batch_dim,
+                layer_state,
+                captures_mixer_input.then_some(&mut mixer_input),
+                command_buffer,
+            )?;
 
-            if step.captures_hidden {
+            if captures_mixer_input {
+                hidden_features.push(mixer_input.expect("the mixer sublayer stores its captured input"));
+            } else if step.captures_hidden {
                 let feature = self
                     .residual_head
                     .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)

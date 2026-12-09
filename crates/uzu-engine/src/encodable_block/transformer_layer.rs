@@ -332,13 +332,15 @@ impl<B: Backend> Sublayer<B> {
         &self,
         stream: ResidualStream<B>,
         row_count: u32,
+        input_capture: Option<&mut Option<B::ScratchBuffer>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         body: impl FnOnce(
             SublayerInput<B>,
             &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         ) -> Result<B::ScratchBuffer, TransformerLayerError<B>>,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
-        self.connection.encode(stream, row_count, self.pre_norm.as_ref(), command_buffer, |input, command_buffer| {
+        let pre_norm = self.pre_norm.as_ref();
+        self.connection.encode(stream, row_count, pre_norm, input_capture, command_buffer, |input, command_buffer| {
             let mut hidden = if let Some(conv) = &self.conv {
                 let SublayerInput::Single(hidden) = input else {
                     // Rejected in `TransformerLayer::new`.
@@ -516,10 +518,23 @@ impl<B: Backend> TransformerLayer<B> {
 
     pub fn encode(
         &self,
+        stream: ResidualStream<B>,
+        per_layer_inputs: Option<impl BufferRef<Backend = B>>,
+        batch_dim: &BatchTopology<B>,
+        state: Option<(MaybeMut<dyn MixerState<B>>, Option<&mut StreamOpStates<B>>)>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
+        self.encode_capturing_mixer_input(stream, per_layer_inputs, batch_dim, state, None, command_buffer)
+    }
+
+    /// [`Self::encode`], with `mixer_input` also receiving the row the mixer sublayer reads before its pre-norm.
+    pub fn encode_capturing_mixer_input(
+        &self,
         mut stream: ResidualStream<B>,
         per_layer_inputs: Option<impl BufferRef<Backend = B>>,
         batch_dim: &BatchTopology<B>,
         state: Option<(MaybeMut<dyn MixerState<B>>, Option<&mut StreamOpStates<B>>)>,
+        mixer_input: Option<&mut Option<B::ScratchBuffer>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<ResidualStream<B>, TransformerLayerError<B>> {
         let row_count = batch_dim.size();
@@ -534,11 +549,12 @@ impl<B: Backend> TransformerLayer<B> {
             stream = op.encode(stream, batch_dim, per_layer_inputs, op_state, command_buffer)?;
         }
 
-        stream = self.mixer_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
-            Ok(self.mixer.encode(hidden, batch_dim, state, command_buffer)?)
-        })?;
+        stream =
+            self.mixer_sublayer.encode(stream, row_count, mixer_input, command_buffer, |hidden, command_buffer| {
+                Ok(self.mixer.encode(hidden, batch_dim, state, command_buffer)?)
+            })?;
 
-        stream = self.mlp_sublayer.encode(stream, row_count, command_buffer, |hidden, command_buffer| {
+        stream = self.mlp_sublayer.encode(stream, row_count, None, command_buffer, |hidden, command_buffer| {
             let SublayerInput::Single(hidden) = hidden else {
                 // Rejected in `TransformerLayer::new`.
                 unreachable!()

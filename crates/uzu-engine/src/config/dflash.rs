@@ -5,6 +5,16 @@ use crate::config::{
     transformer_layer::TransformerLayerConfig,
 };
 
+/// How a hyper-connected target's parallel residual streams reduce to the row a draft reads at each target layer id.
+#[uzu_config]
+#[serde(rename_all = "snake_case")]
+pub enum TargetHiddenReduction {
+    /// The mean of the streams the layer writes.
+    StreamMean,
+    /// The mix of those streams that the next layer's mixer reads, as SGLang's DFlash capture of Qwen4 records it.
+    NextLayerMix,
+}
+
 #[uzu_config]
 pub struct DFlashDraftConfig {
     pub model_dim: u32,
@@ -19,4 +29,6 @@ pub struct DFlashDraftConfig {
     pub rope_config: AnyRoPEConfig,
     pub layer_configs: Box<[TransformerLayerConfig]>,
     pub output_norm_config: NormalizationConfig,
+    #[serde(default)]
+    pub target_hidden_reduction: Option<TargetHiddenReduction>,
 }

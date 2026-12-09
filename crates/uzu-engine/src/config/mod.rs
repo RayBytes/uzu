@@ -6,6 +6,7 @@ pub mod confidence_head_tree_attention;
 pub mod decoder;
 pub mod dflare;
 pub mod dflash;
+pub mod dflash2_selector;
 pub mod dspark;
 pub mod embedding;
 pub mod linear;
@@ -25,5 +26,9 @@ pub mod vision;
 pub mod weaver;
 pub mod weight_matrix;
 
-#[uzu_engine_macros::uzu_config_abstract(weaver::WeaverConfig, dspark::DSparkConfig)]
+#[uzu_engine_macros::uzu_config_abstract(
+    weaver::WeaverConfig,
+    dspark::DSparkConfig,
+    dflash2_selector::DFlash2SelectorConfig
+)]
 pub struct DraftAdapterConfig;

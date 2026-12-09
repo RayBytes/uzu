@@ -80,6 +80,8 @@ pub enum ResidualEncodeError<B: Backend> {
     Backend(#[source] B::Error),
     #[error("Linear encoding error: {0}")]
     LinearEncode(#[from] LinearEncodeError<B>),
+    #[error("{0} cannot capture its sublayer input")]
+    UnsupportedInputCapture(&'static str),
 }
 
 pub enum ResidualConnection<B: Backend> {
@@ -113,11 +115,14 @@ impl<B: Backend> ResidualConnection<B> {
         })
     }
 
+    /// With `input_capture`, also stores a copy of the row the sublayer reads before its pre-norm: the stream of an
+    /// additive residual, the stream mix of a gated one.
     pub fn encode<E: From<ResidualEncodeError<B>>>(
         &self,
         stream: ResidualStream<B>,
         row_count: u32,
         pre_norm: Option<&Normalization<B>>,
+        input_capture: Option<&mut Option<B::ScratchBuffer>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
         body: impl FnOnce(
             SublayerInput<B>,
@@ -129,6 +134,7 @@ impl<B: Backend> ResidualConnection<B> {
                 stream.into_single().unwrap(),
                 row_count,
                 pre_norm,
+                input_capture,
                 command_buffer,
                 body,
             )?),
@@ -136,12 +142,27 @@ impl<B: Backend> ResidualConnection<B> {
                 stream.into_single().unwrap(),
                 row_count,
                 pre_norm,
+                input_capture,
                 command_buffer,
                 body,
             )?),
-            Self::BlockAttention(connection) => connection.encode(stream, row_count, pre_norm, command_buffer, body)?,
+            Self::BlockAttention(connection) => {
+                if input_capture.is_some() {
+                    return Err(ResidualEncodeError::UnsupportedInputCapture("A block attention residual").into());
+                }
+                connection.encode(stream, row_count, pre_norm, command_buffer, body)?
+            },
         })
     }
+}
+
+fn capture_copy<B: Backend>(
+    input: &B::ScratchBuffer,
+    command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+) -> Result<B::ScratchBuffer, ResidualEncodeError<B>> {
+    let mut copy = command_buffer.allocate_scratch(input.size()).map_err(ResidualEncodeError::Backend)?;
+    command_buffer.encode_copy(input, &mut copy);
+    Ok(copy)
 }
 
 fn encode_pre_norm<B: Backend>(

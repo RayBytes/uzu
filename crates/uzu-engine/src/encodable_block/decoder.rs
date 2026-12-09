@@ -14,7 +14,8 @@ use crate::{
         normalization::{Normalization, NormalizationNewError, ShortcutMode},
         per_layer_embedding::{PerLayerEmbedding, PerLayerEmbeddingError},
         transformer::{
-            NGramRead, Transformer, TransformerEncodeError, TransformerNewError, TransformerPass, TransformerState,
+            HiddenFeatureCapture, NGramRead, Transformer, TransformerEncodeError, TransformerNewError, TransformerPass,
+            TransformerState,
         },
         transformer_layer::TransformerLayerError,
     },
@@ -65,7 +66,7 @@ impl<B: Backend> Decoder<B> {
         data_type: DataType,
         config: &DecoderConfig,
         tree_budget: Option<u32>,
-        hidden_feature_indices: Option<&[u32]>,
+        hidden_feature_capture: Option<HiddenFeatureCapture<'_>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, DecoderError<B>> {
@@ -141,7 +142,7 @@ impl<B: Backend> Decoder<B> {
             data_type,
             readout_input_hadamard_factors,
             &config.transformer_config,
-            hidden_feature_indices,
+            hidden_feature_capture,
             &parameter_tree.subtree("transformer"),
             context,
         )

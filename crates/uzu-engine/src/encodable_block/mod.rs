@@ -6,6 +6,7 @@ pub mod convolution;
 pub mod decision;
 pub mod decoder;
 pub mod dflash;
+pub mod dflash2_selector;
 pub mod embedding;
 pub mod embedding_table;
 pub mod embedding_table_disk;
