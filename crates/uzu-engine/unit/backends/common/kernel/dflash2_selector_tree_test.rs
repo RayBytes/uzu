@@ -28,6 +28,8 @@ struct Lattice {
     selector_hidden: Vec<f32>,
     predecessor_codebook: Vec<f32>,
     successor_codebook: Vec<f32>,
+    /// The token of each logit column; the identity unless a test permutes it.
+    column_tokens: Option<Vec<u32>>,
 }
 
 impl Lattice {
@@ -73,6 +75,8 @@ fn run<B: Backend>(
     let selector_hidden = create_buffer_with_data::<B, bf16>(&context, &bf16s(&lattice.selector_hidden));
     let predecessor = create_buffer_with_data::<B, bf16>(&context, &bf16s(&lattice.predecessor_codebook));
     let successor = create_buffer_with_data::<B, bf16>(&context, &bf16s(&lattice.successor_codebook));
+    let column_tokens = lattice.column_tokens.clone().unwrap_or_else(|| (0..lattice.vocab_size).collect());
+    let column_tokens = create_buffer_with_data::<B, u32>(&context, &column_tokens);
     let root_token = create_buffer_with_data::<B, u32>(&context, &[root]);
     let calibration = create_buffer_with_data::<B, f32>(&context, &shape.calibration);
     let budget = shape.budget as usize;
@@ -88,6 +92,7 @@ fn run<B: Backend>(
         &selector_hidden,
         &predecessor,
         &successor,
+        &column_tokens,
         &root_token,
         &calibration,
         &mut nodes,
@@ -151,6 +156,7 @@ fn plain_lattice(
         selector_hidden: vec![0.0; (rows * rank) as usize],
         predecessor_codebook: vec![0.0; (vocab_size * rank) as usize],
         successor_codebook: vec![0.0; (vocab_size * rank) as usize],
+        column_tokens: None,
     }
 }
 
@@ -262,6 +268,7 @@ fn stochastic_selector_tree_matches_across_backends_and_seeds_by_depth() {
         selector_hidden: (0..rows * rank).map(|_| rng.random_range(-2..=2) as f32 * 0.5).collect(),
         predecessor_codebook: (0..vocab_size * rank).map(|_| rng.random_range(-2..=2) as f32 * 0.25).collect(),
         successor_codebook: (0..vocab_size * rank).map(|_| rng.random_range(-2..=2) as f32 * 0.25).collect(),
+        column_tokens: None,
     };
     for (budget, max_children, noise_scale) in [(16, 4, None), (24, 3, Some(0.7)), (64, 8, Some(1.0))] {
         let shape = TreeShape {
@@ -308,4 +315,24 @@ fn selector_tree_grows_by_calibrated_chances_and_reports_draft_probabilities() {
     calibration[2] = -6.0;
     let (nodes, tokens, _, _) = on_all_backends(&lattice, 9, &shape(calibration));
     assert_eq!((&tokens[..3], nodes[2].height), (&[9, 1, 2][..], 1));
+}
+
+#[uzu_test]
+fn selector_tree_names_columns_by_their_tokens() {
+    // Columns hold the readout's rows as stored: column c is token 63 - c.
+    let mut lattice = plain_lattice(2, 2);
+    lattice.column_tokens = Some((0..lattice.vocab_size).rev().collect());
+    let (_, tokens, _, _) = on_all_backends(
+        &lattice,
+        5,
+        &TreeShape {
+            budget: 3,
+            max_depth: 3,
+            max_children: 1,
+            noise_scale: None,
+            calibration: IDENTITY,
+        },
+    );
+    // Rows' best columns are 1 and 11, so the chain is 5, then tokens 62 and 52.
+    assert_eq!(&tokens[..3], &[5, 62, 52]);
 }

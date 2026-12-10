@@ -341,6 +341,28 @@ impl<B: Backend> OutputStack<B> {
         Ok(output)
     }
 
+    /// The logits of the first `count` rows as the stack stores them, which [`Self::physical_tokens`] names:
+    /// a stack whose row positions put its common tokens first reads only those.
+    pub fn encode_physical_prefix(
+        &self,
+        input: MatmulA<impl BufferRef<Backend = B>>,
+        batch_dim: u32,
+        count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, LinearEncodeError<B>> {
+        if self.output_rotation.is_some() {
+            return Err(LinearEncodeError::UnsupportedInput("output rotation requires full, ordered output"));
+        }
+        assert!(count > 0 && count <= self.output_dim, "physical prefix outside the stack's rows");
+        let command_buffer = &mut *command_buffer.debug_group("linear projection (physical prefix)");
+        self.project(input, batch_dim, OutputRows::<&B::ScratchBuffer>::Prefix(count), command_buffer)
+    }
+
+    /// The token of each stored row, or `None` where rows are stored in token order.
+    pub fn physical_tokens(&self) -> Option<&[u32]> {
+        self.row_positions.as_ref().map(RowPositions::physical_tokens)
+    }
+
     fn project(
         &self,
         input: MatmulA<impl BufferRef<Backend = B>>,
@@ -518,6 +540,8 @@ pub enum RowPositionsError<B: Backend> {
 
 pub struct RowPositions<B: Backend> {
     row_positions: B::GlobalGpuBuffer,
+    /// The token of each stored row: the inverse of `row_positions`.
+    physical_tokens: Box<[u32]>,
     size: u32,
     map: <B::Kernels as Kernels>::MapTokenIdsKernel,
     gather: <B::Kernels as Kernels>::GatherVocabularyLogitsKernel,
@@ -548,13 +572,22 @@ impl<B: Backend> RowPositions<B> {
     ) -> Result<Self, RowPositionsError<B>> {
         let mut positions = context.create_buffer_cpu_gpu(size_of_val(rows)).map_err(RowPositionsError::Backend)?;
         positions.copyin(rows);
+        let mut physical_tokens = vec![0u32; rows.len()];
+        for (token, &row) in rows.iter().enumerate() {
+            physical_tokens[row as usize] = token as u32;
+        }
         Ok(Self {
             row_positions: positions.handoff().map_err(RowPositionsError::Backend)?,
+            physical_tokens: physical_tokens.into_boxed_slice(),
             size: rows.len() as u32,
             map: <B::Kernels as Kernels>::MapTokenIdsKernel::new(context).map_err(RowPositionsError::Backend)?,
             gather: <B::Kernels as Kernels>::GatherVocabularyLogitsKernel::new(context, data_type)
                 .map_err(RowPositionsError::Backend)?,
         })
+    }
+
+    pub fn physical_tokens(&self) -> &[u32] {
+        &self.physical_tokens
     }
 
     pub fn map_ids(

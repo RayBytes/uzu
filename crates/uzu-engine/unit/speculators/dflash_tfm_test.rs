@@ -47,6 +47,7 @@ fn weaver_shape_prune_sigma_round_trips() {
                 expand_width: 4,
                 prune_sigma,
             },
+            draft_rows: None,
         };
         let json = serde_json::to_string(&shape).unwrap();
         assert_eq!(serde_json::from_str::<DFlashTfmTreeShape>(&json).unwrap(), shape, "{json}");

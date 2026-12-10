@@ -49,6 +49,7 @@ pub fn dflash2_selector_tree(
     selector_hidden: *const bf16,
     predecessor_codebook: *const bf16,
     successor_codebook: *const bf16,
+    column_tokens: *const u32,
     root_token: *const u32,
     calibration: *const f32,
     nodes: *mut TrieNode,
@@ -98,7 +99,7 @@ pub fn dflash2_selector_tree(
         let scored = (0..top_k)
             .map(|k| {
                 let index = depth_index * top_k + k;
-                let candidate = unsafe { *candidate_ids.add(index) };
+                let candidate = unsafe { *column_tokens.add(*candidate_ids.add(index) as usize) };
                 let successor = row(successor_codebook, candidate as usize);
                 let transition = context.iter().zip(successor).map(|(c, s)| c * s.to_f32()).sum::<f32>();
                 let noise = if stochastic {

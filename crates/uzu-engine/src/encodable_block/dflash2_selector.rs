@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
+        Backend, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer, GlobalBufferCpuGpu, Kernels,
         kernel::{DFlash2SelectorTreeKernel, radix_top_k_small::RadixTopKSmall},
     },
     config::dflash2_selector::DFlash2SelectorConfig,
@@ -81,6 +81,8 @@ pub struct DFlash2Selector<B: Backend> {
     successor_codebook: B::GlobalGpuBuffer,
     top_k: <B::Kernels as Kernels>::RadixTopKSmall,
     tree: [<B::Kernels as Kernels>::DFlash2SelectorTreeKernel; 2],
+    /// The token of each readout row as stored (u32), which the draft's logit columns follow.
+    column_tokens: B::GlobalGpuBuffer,
     model_dim: u32,
     vocab_size: u32,
     rank: u32,
@@ -91,6 +93,7 @@ impl<B: Backend> DFlash2Selector<B> {
         config: &DFlash2SelectorConfig,
         draft_model_dim: u32,
         draft_vocab_size: u32,
+        readout_physical_tokens: Option<&[u32]>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, DFlash2SelectorNewError<B>> {
@@ -126,7 +129,15 @@ impl<B: Backend> DFlash2Selector<B> {
             <B::Kernels as Kernels>::DFlash2SelectorTreeKernel::new(context, true)
                 .map_err(DFlash2SelectorNewError::Backend)?,
         ];
+        let column_tokens = match readout_physical_tokens {
+            Some(tokens) => tokens.into(),
+            None => (0..config.vocab_size).collect::<Box<[u32]>>(),
+        };
+        let mut column_tokens_buffer =
+            context.create_buffer_cpu_gpu(size_of_val(&*column_tokens)).map_err(DFlash2SelectorNewError::Backend)?;
+        column_tokens_buffer.copyin(&column_tokens);
         Ok(Self {
+            column_tokens: column_tokens_buffer.handoff().map_err(DFlash2SelectorNewError::Backend)?,
             hidden_projection,
             predecessor_codebook,
             successor_codebook,
@@ -173,6 +184,7 @@ impl<B: Backend> DFlash2Selector<B> {
         &self,
         draft_hidden: impl BufferRef<Backend = B>,
         logits: impl BufferRef<Backend = B>,
+        logit_columns: u32,
         root_token: impl BufferRef<Backend = B>,
         shape: &DFlash2SelectorTreeShape,
         sampling: &SelectorSampling,
@@ -186,7 +198,7 @@ impl<B: Backend> DFlash2Selector<B> {
         Self::validate_shape(shape, shape.rows).map_err(DFlash2SelectorEncodeError::InvalidShape)?;
         let rows = shape.rows;
         assert!(
-            logits.size() >= size_for_shape(&[rows, self.vocab_size], DATA_TYPE),
+            logit_columns <= self.vocab_size && logits.size() >= size_for_shape(&[rows, logit_columns], DATA_TYPE),
             "draft logits do not cover the lookahead rows"
         );
         let row_bytes = size_for_shape(&[self.model_dim], DATA_TYPE);
@@ -205,7 +217,7 @@ impl<B: Backend> DFlash2Selector<B> {
                 &mut candidate_ids,
                 &mut candidate_logits,
                 rows,
-                self.vocab_size,
+                logit_columns,
                 shape.candidates,
                 true,
                 command_buffer,
@@ -240,6 +252,7 @@ impl<B: Backend> DFlash2Selector<B> {
             &selector_hidden,
             &self.predecessor_codebook,
             &self.successor_codebook,
+            &self.column_tokens,
             root_token,
             &calibration,
             nodes,

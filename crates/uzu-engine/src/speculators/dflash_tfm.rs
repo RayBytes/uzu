@@ -106,6 +106,10 @@ pub struct DFlashTfmTreeShape {
     pub max_tree_depth: u32,
     pub dflash_depth_override: Option<u32>,
     pub construction_method: DFlashTfmTreeConstructionMethod,
+    /// A selector tree's draft proposes from the target readout's first `draft_rows` stored rows, and reads only
+    /// those; a readout that stores its common tokens first (row positions) keeps them there. All rows by default.
+    #[serde(default)]
+    pub draft_rows: Option<u32>,
 }
 
 pub struct TreeProposal<B: Backend> {
@@ -287,6 +291,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                         selector_config,
                         config.draft_config.model_dim,
                         draft_vocab_size,
+                        target_embedding.readout_physical_tokens(),
                         &speculator_tree.subtree("adapter"),
                         &*context,
                     )
@@ -438,6 +443,13 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             DFlashTfmTreeConstructionMethod::Selector {
                 ..
             } => {
+                if shape.draft_rows.is_some_and(|rows| rows == 0 || rows > self.dflash.vocab_size()) {
+                    return Err(DFlashTreeError::InvalidTreeShape(format!(
+                        "draft rows {:?} are outside 1..={}",
+                        shape.draft_rows,
+                        self.dflash.vocab_size()
+                    )));
+                }
                 assert!(
                     self.selector.is_some(),
                     "selector tree construction requires a speculator with selector weights"
@@ -481,8 +493,25 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     ) -> Result<TreeDraft<B>, DFlashTreeError<B>> {
         let dflash_depth = self.dflash_depth(shape)?;
         let root_position = state.context_length();
-        let dflash_output =
-            self.dflash.encode_draft(target_embedding, target_output_token, dflash_depth, state, command_buffer)?;
+        // A selector names its logit columns by the readout's stored rows, so it reads them in that order (all of
+        // them unless the shape says how many); the other trees take logits in token order.
+        let readout_rows = match shape.construction_method {
+            DFlashTfmTreeConstructionMethod::Selector {
+                ..
+            } => Some(shape.draft_rows.unwrap_or(self.dflash.vocab_size())),
+            _ if shape.draft_rows.is_some() => {
+                return Err(DFlashTreeError::InvalidTreeShape("draft rows need a selector tree".to_string()));
+            },
+            _ => None,
+        };
+        let dflash_output = self.dflash.encode_draft(
+            target_embedding,
+            target_output_token,
+            dflash_depth,
+            readout_rows,
+            state,
+            command_buffer,
+        )?;
         let candidates = self
             .weaver
             .as_ref()
@@ -707,6 +736,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 selector.encode_tree(
                     &draft.dflash_output.draft_hidden,
                     &draft.dflash_output.logits,
+                    draft.dflash_output.logit_columns,
                     target_output_token,
                     &Self::selector_shape(&shape, draft.dflash_depth),
                     &sampling,

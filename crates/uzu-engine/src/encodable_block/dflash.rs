@@ -64,7 +64,9 @@ pub struct DFlash<B: Backend> {
 
 pub struct DFlashOutput<B: Backend> {
     pub draft_hidden: B::ScratchBuffer,
+    /// `[lookahead rows, logit_columns]`: the whole vocabulary, or the readout's first stored rows.
     pub logits: B::ScratchBuffer,
+    pub logit_columns: u32,
 }
 
 #[derive(Debug, Error)]
@@ -240,6 +242,10 @@ impl<B: Backend> DFlash<B> {
         kv_width.ok_or(DFlashNewError::InvalidConfig("at least one draft layer is required"))
     }
 
+    pub fn vocab_size(&self) -> u32 {
+        self.vocab_size
+    }
+
     pub fn block_size(&self) -> u32 {
         self.block_size
     }
@@ -392,6 +398,7 @@ impl<B: Backend> DFlash<B> {
         target_embedding: &Embedding<B>,
         target_output_token: impl BufferRef<Backend = B>,
         batch_size: u32,
+        readout_rows: Option<u32>,
         state: &mut DFlashState<B>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<DFlashOutput<B>, DFlashEncodeError<B>> {
@@ -439,18 +446,34 @@ impl<B: Backend> DFlash<B> {
         let mut lookahead_hidden =
             command_buffer.allocate_scratch(lookahead_rows.iter().len()).map_err(DFlashEncodeError::Backend)?;
         command_buffer.encode_copy(draft_hidden.subrange(lookahead_rows), &mut lookahead_hidden);
-        let logits = target_embedding.encode_readout(
-            &lookahead_hidden,
-            batch_size - 1,
-            self.vocab_size,
-            None::<&B::ScratchBuffer>,
-            false,
-            command_buffer,
-        )?;
+        // A draft that proposes from the readout's first stored rows reads only those (`readout_rows`).
+        let (logits, logit_columns) = match readout_rows {
+            Some(rows) => (
+                target_embedding.encode_readout_physical_prefix(
+                    &lookahead_hidden,
+                    batch_size - 1,
+                    rows,
+                    command_buffer,
+                )?,
+                rows,
+            ),
+            None => (
+                target_embedding.encode_readout(
+                    &lookahead_hidden,
+                    batch_size - 1,
+                    self.vocab_size,
+                    None::<&B::ScratchBuffer>,
+                    false,
+                    command_buffer,
+                )?,
+                self.vocab_size,
+            ),
+        };
 
         Ok(DFlashOutput {
             draft_hidden,
             logits,
+            logit_columns,
         })
     }
 }

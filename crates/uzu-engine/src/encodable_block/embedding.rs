@@ -213,6 +213,50 @@ impl<B: Backend> Embedding<B> {
         Ok(output)
     }
 
+    /// The logits of the first `count` readout rows in the order the readout stores them, which
+    /// [`Self::readout_physical_tokens`] names: for a readout that stores its common tokens first, the logits of
+    /// those alone, at a fraction of the full readout's cost.
+    pub fn encode_readout_physical_prefix(
+        &self,
+        input_buffer: impl BufferRef<Backend = B>,
+        batch_dim: u32,
+        count: u32,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<B::ScratchBuffer, EmbeddingError<B>> {
+        let command_buffer = &mut *command_buffer.debug_group("embedding readout (physical prefix)");
+        match &self.tying {
+            EmbeddingTying::Untied {
+                output,
+                ..
+            } => Ok(output.encode_physical_prefix(
+                MatmulA::full_precision(input_buffer),
+                batch_dim,
+                count,
+                command_buffer,
+            )?),
+            EmbeddingTying::Tied {
+                table,
+                ..
+            } => {
+                assert!(table.row_positions.is_none(), "a tied readout with row positions has no physical prefix");
+                self.project_rows(input_buffer, batch_dim, count, None::<&B::ScratchBuffer>, command_buffer)
+            },
+        }
+    }
+
+    /// The token of each readout row as stored, or `None` where rows are in token order.
+    pub fn readout_physical_tokens(&self) -> Option<&[u32]> {
+        match &self.tying {
+            EmbeddingTying::Untied {
+                output,
+                ..
+            } => output.physical_tokens(),
+            EmbeddingTying::Tied {
+                ..
+            } => None,
+        }
+    }
+
     pub fn encode_readout(
         &self,
         input_buffer: impl BufferRef<Backend = B>,

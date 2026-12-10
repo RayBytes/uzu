@@ -28,7 +28,8 @@ METAL_FUNC uint64_t selector_prng_derive(uint64_t seed, uint64_t index) {
 
 // Grows a DFlash2 draft's proposal tree from its candidate lattice and writes it as a preorder trie.
 //
-// Row `d` of the candidates holds the draft's `top_k` best tokens for depth `d + 1`, best first. A node at depth `d`
+// Row `d` of the candidates holds the draft's `top_k` best logit columns for depth `d + 1`, best first, whose tokens
+// `column_tokens` names (the draft may read only the readout's first stored rows). A node at depth `d`
 // scores those candidates with the selector, `logit + sum_r predecessor[node token, r] * hidden[d, r] *
 // successor[candidate, r]`, plus, for a stochastic target, the Gumbel noise its sampler adds at that node (scaled by
 // the temperature `noise_scale`: the sampler draws argmax(l / T + G) = argmax(l + T G)). The tree then takes, best
@@ -46,6 +47,7 @@ PUBLIC KERNEL(DFlash2SelectorTree)(
     const device bfloat* selector_hidden,
     const device bfloat* predecessor_codebook,
     const device bfloat* successor_codebook,
+    const device uint* column_tokens,
     const device uint* root_token,
     const device float* calibration,
     device TrieNode* nodes,
@@ -111,7 +113,7 @@ PUBLIC KERNEL(DFlash2SelectorTree)(
 
     const uint64_t seed = selector_prng_derive(prng_seed, uint64_t(root_position) + depth);
     for (uint k = simdgroup; k < top_k; k += SELECTOR_SIMDGROUPS) {
-      const uint candidate = candidate_ids[depth * top_k + k];
+      const uint candidate = column_tokens[candidate_ids[depth * top_k + k]];
       const device bfloat* successor = successor_codebook + uint64_t(candidate) * rank;
       float partial = 0.0f;
       for (uint r = lane; r < rank; r += METAL_SIMD_SIZE) {
@@ -145,7 +147,7 @@ PUBLIC KERNEL(DFlash2SelectorTree)(
           best = scores[k] > scores[best] ? k : best;
         }
         const float draft_logprob = scores[best] - log_total;
-        child_tokens[node * SELECTOR_MAX_CANDIDATES + child] = candidate_ids[depth * top_k + best];
+        child_tokens[node * SELECTOR_MAX_CANDIDATES + child] = column_tokens[candidate_ids[depth * top_k + best]];
         child_draft_logprobs[node * SELECTOR_MAX_CANDIDATES + child] = draft_logprob;
         child_logprobs[node * SELECTOR_MAX_CANDIDATES + child] = calibrated(draft_logprob, depth);
         scores[best] = -INFINITY;
