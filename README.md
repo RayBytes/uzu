@@ -1,3 +1,26 @@
+# uzu, with Inco's DFlash2 drafter for Qwen4-35B-A3B
+
+This is a (slop) fork of [Mirai's uzu](https://github.com/trymirai/uzu) that runs
+[Inco's DFlash2 draft](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) as the speculator of Mirai's
+Qwen4-35B-A3B-M: DFlash2's candidate selector, the hidden-state capture its training used, and an online acceptance
+model. I don't back the code quality, but the performance indeed is real!
+
+On Mirai's release benchmark it decodes around 7% faster than stock uzu on an M5 Pro (~160 vs ~149
+tok/s), and 8–18% faster in long-context and greedy runs.
+
+```sh
+cargo build --release -p cli
+scripts/inco-dflash2/setup.sh models/Qwen4-35B-A3B-M-inco
+target/release/cli server --model models/Qwen4-35B-A3B-M-inco --port 8013
+```
+
+Details, results and client setup (OpenCode, Pi, Claude Code): [docs/inco-dflash2.md](docs/inco-dflash2.md).
+The rest of this README is upstream's!
+
+(will be updating personally from time to time as I merge stuff from upstream. Ideally, want to further also include features I want in mainline uzu, like multiple concurrent streams, and more)
+
+---
+
 # uzu
 
 A high-performance inference engine for AI models.
