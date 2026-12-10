@@ -12,6 +12,7 @@ use crate::{
     data_type::DataType,
     encodable_block::linear::{Linear, LinearBlockError, LinearEncodeError},
     safetensors::{ParameterLoaderError, ParameterTree},
+    speculators::selector_calibration::Acceptance,
     utils::size_for_shape::size_for_shape,
 };
 
@@ -68,6 +69,8 @@ pub struct SelectorTreeOutputs<'a, B: Backend> {
     pub nodes: &'a mut B::GlobalGpuBuffer,
     pub token_ids: &'a mut B::GlobalGpuBuffer,
     pub seeds: Option<&'a mut B::GlobalGpuBuffer>,
+    /// Each node's draft probability among its parent's candidates (f32), -1 for the root and padding.
+    pub draft_probs: &'a mut B::GlobalGpuBuffer,
 }
 
 /// DFlash2's candidate selector, which proposes a tree over the draft's top candidates per lookahead row, scoring
@@ -173,6 +176,7 @@ impl<B: Backend> DFlash2Selector<B> {
         root_token: impl BufferRef<Backend = B>,
         shape: &DFlash2SelectorTreeShape,
         sampling: &SelectorSampling,
+        acceptance: &Acceptance,
         prng_seed: u64,
         root_position: u32,
         outputs: SelectorTreeOutputs<'_, B>,
@@ -225,7 +229,11 @@ impl<B: Backend> DFlash2Selector<B> {
             nodes,
             token_ids,
             seeds,
+            draft_probs,
         } = outputs;
+        let calibration = command_buffer
+            .allocate_constant_from_slice(&acceptance.parameters())
+            .map_err(DFlash2SelectorEncodeError::Backend)?;
         self.tree[usize::from(stochastic)].encode(
             &candidate_ids,
             &candidate_logits,
@@ -233,9 +241,11 @@ impl<B: Backend> DFlash2Selector<B> {
             &self.predecessor_codebook,
             &self.successor_codebook,
             root_token,
+            &calibration,
             nodes,
             token_ids,
             seeds,
+            draft_probs,
             rows,
             shape.candidates,
             self.rank,

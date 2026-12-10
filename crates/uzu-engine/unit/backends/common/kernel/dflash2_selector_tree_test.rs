@@ -11,6 +11,7 @@ use crate::{
         gpu_types::trie::TrieNode, kernel::DFlash2SelectorTreeKernel,
     },
     encodable_block::sampling::PRng,
+    speculators::selector_calibration::PARAMETERS,
     tests::helpers::{buffer_to_vec, create_buffer, create_buffer_with_data, create_context, for_each_backend},
 };
 
@@ -40,10 +41,19 @@ struct TreeShape {
     max_depth: u32,
     max_children: u32,
     noise_scale: Option<f32>,
+    /// The slope, then each proposal position's intercept.
+    calibration: [f32; PARAMETERS],
 }
 
-/// Preorder nodes as (token, depth, parent index), and the trie's per-node seeds.
-type Tree = (Vec<TrieNode>, Vec<u32>, Vec<u64>);
+/// The calibration under which a child's chance is its draft probability.
+const IDENTITY: [f32; PARAMETERS] = {
+    let mut calibration = [0.0; PARAMETERS];
+    calibration[0] = 1.0;
+    calibration
+};
+
+/// Preorder nodes, their tokens, their seeds and their draft probabilities.
+type Tree = (Vec<TrieNode>, Vec<u32>, Vec<u64>, Vec<f32>);
 
 fn bf16s(values: &[f32]) -> Vec<bf16> {
     values.iter().copied().map(bf16::from_f32).collect()
@@ -64,10 +74,12 @@ fn run<B: Backend>(
     let predecessor = create_buffer_with_data::<B, bf16>(&context, &bf16s(&lattice.predecessor_codebook));
     let successor = create_buffer_with_data::<B, bf16>(&context, &bf16s(&lattice.successor_codebook));
     let root_token = create_buffer_with_data::<B, u32>(&context, &[root]);
+    let calibration = create_buffer_with_data::<B, f32>(&context, &shape.calibration);
     let budget = shape.budget as usize;
     let mut nodes = create_buffer::<B, u32>(&context, budget * size_of::<TrieNode>() / size_of::<u32>());
     let mut token_ids = create_buffer::<B, u32>(&context, budget);
     let mut seeds = stochastic.then(|| create_buffer::<B, u64>(&context, budget));
+    let mut draft_probs = create_buffer::<B, f32>(&context, budget);
 
     let mut command_buffer = context.create_command_buffer(None, None).expect("command buffer");
     kernel.encode(
@@ -77,9 +89,11 @@ fn run<B: Backend>(
         &predecessor,
         &successor,
         &root_token,
+        &calibration,
         &mut nodes,
         &mut token_ids,
         seeds.as_mut(),
+        &mut draft_probs,
         lattice.rows(),
         lattice.top_k,
         lattice.rank,
@@ -97,7 +111,8 @@ fn run<B: Backend>(
     let nodes = bytemuck::cast_slice::<u32, TrieNode>(&buffer_to_vec::<B, u32>(&*context, &nodes)).to_vec();
     let token_ids = buffer_to_vec::<B, u32>(&*context, &token_ids);
     let seeds = seeds.map(|seeds| buffer_to_vec::<B, u64>(&*context, &seeds)).unwrap_or_default();
-    (nodes, token_ids, seeds)
+    let draft_probs = buffer_to_vec::<B, f32>(&*context, &draft_probs);
+    (nodes, token_ids, seeds, draft_probs)
 }
 
 fn on_all_backends(
@@ -114,6 +129,9 @@ fn on_all_backends(
         assert_eq!(bytemuck::cast_slice::<_, u32>(&first.0), bytemuck::cast_slice::<_, u32>(&other.0), "nodes differ");
         assert_eq!(first.1, other.1, "token ids differ");
         assert_eq!(first.2, other.2, "seeds differ");
+        for (a, b) in first.3.iter().zip(&other.3) {
+            assert!((a - b).abs() < 1e-4, "draft probabilities differ: {a} and {b}");
+        }
     }
     trees.swap_remove(0)
 }
@@ -137,7 +155,7 @@ fn plain_lattice(
 }
 
 fn assert_well_formed(tree: &Tree) {
-    let (nodes, _, _) = tree;
+    let (nodes, _, _, _) = tree;
     let count = nodes.iter().take_while(|node| node.trie_start != u32::MAX).count();
     for (index, node) in nodes[..count].iter().enumerate() {
         assert_eq!(node.trie_start, index as u32, "preorder index");
@@ -157,14 +175,19 @@ fn assert_well_formed(tree: &Tree) {
 #[uzu_test]
 fn selector_tree_of_one_child_a_node_is_the_argmax_chain() {
     let lattice = plain_lattice(3, 4);
-    let tree = on_all_backends(&lattice, 7, &TreeShape {
-        budget: 6,
-        max_depth: 4,
-        max_children: 1,
-        noise_scale: None,
-    });
+    let tree = on_all_backends(
+        &lattice,
+        7,
+        &TreeShape {
+            budget: 6,
+            max_depth: 4,
+            max_children: 1,
+            noise_scale: None,
+            calibration: IDENTITY,
+        },
+    );
     assert_well_formed(&tree);
-    let (nodes, tokens, _) = &tree;
+    let (nodes, tokens, _, _) = &tree;
     assert_eq!(&tokens[..4], &[7, 1, 11, 21]);
     assert_eq!(nodes.iter().map(|node| node.height).take(4).collect::<Vec<_>>(), [0, 1, 2, 3]);
     assert_eq!(nodes[0].trie_end, 3);
@@ -177,14 +200,19 @@ fn selector_tree_grows_best_first_by_summed_log_probabilities() {
     // candidate's own child, whose row is flat.
     let mut lattice = plain_lattice(2, 4);
     lattice.candidate_logits = vec![0.0, -0.1, -8.0, -8.0, 0.0, 0.0, 0.0, 0.0];
-    let tree = on_all_backends(&lattice, 3, &TreeShape {
-        budget: 3,
-        max_depth: 3,
-        max_children: 4,
-        noise_scale: None,
-    });
+    let tree = on_all_backends(
+        &lattice,
+        3,
+        &TreeShape {
+            budget: 3,
+            max_depth: 3,
+            max_children: 4,
+            noise_scale: None,
+            calibration: IDENTITY,
+        },
+    );
     assert_well_formed(&tree);
-    let (nodes, tokens, _) = &tree;
+    let (nodes, tokens, _, _) = &tree;
     assert_eq!(&tokens[..3], &[3, 1, 2]);
     assert_eq!((nodes[1].parent, nodes[2].parent), (0, 0));
 }
@@ -198,14 +226,19 @@ fn selector_transition_depends_on_the_predecessor() {
     lattice.selector_hidden[rank] = 1.0;
     lattice.predecessor_codebook[rank] = 4.0;
     lattice.successor_codebook[12 * rank] = 1.0;
-    let tree = on_all_backends(&lattice, 5, &TreeShape {
-        budget: 5,
-        max_depth: 3,
-        max_children: 2,
-        noise_scale: None,
-    });
+    let tree = on_all_backends(
+        &lattice,
+        5,
+        &TreeShape {
+            budget: 5,
+            max_depth: 3,
+            max_children: 2,
+            noise_scale: None,
+            calibration: IDENTITY,
+        },
+    );
     assert_well_formed(&tree);
-    let (nodes, tokens, _) = &tree;
+    let (nodes, tokens, _, _) = &tree;
     let children_of = |token: u32| {
         let parent = tokens.iter().position(|&t| t == token).expect("node in tree") as i32;
         nodes.iter().zip(tokens).filter(|(node, _)| node.parent == parent).map(|(_, &t)| t).collect::<Vec<_>>()
@@ -225,9 +258,7 @@ fn stochastic_selector_tree_matches_across_backends_and_seeds_by_depth() {
         top_k,
         candidate_ids: (0..rows * top_k).map(|_| rng.random_range(0..vocab_size)).collect(),
         // Quarter steps keep sums exact, so float addition order cannot reorder candidates.
-        candidate_logits: (0..rows)
-            .flat_map(|_| (0..top_k).map(|k| -(k as f32) * 0.75).collect::<Vec<_>>())
-            .collect(),
+        candidate_logits: (0..rows).flat_map(|_| (0..top_k).map(|k| -(k as f32) * 0.75).collect::<Vec<_>>()).collect(),
         selector_hidden: (0..rows * rank).map(|_| rng.random_range(-2..=2) as f32 * 0.5).collect(),
         predecessor_codebook: (0..vocab_size * rank).map(|_| rng.random_range(-2..=2) as f32 * 0.25).collect(),
         successor_codebook: (0..vocab_size * rank).map(|_| rng.random_range(-2..=2) as f32 * 0.25).collect(),
@@ -238,10 +269,11 @@ fn stochastic_selector_tree_matches_across_backends_and_seeds_by_depth() {
             max_depth: rows + 1,
             max_children,
             noise_scale,
+            calibration: IDENTITY,
         };
         let tree = on_all_backends(&lattice, 999, &shape);
         assert_well_formed(&tree);
-        let (nodes, _, seeds) = &tree;
+        let (nodes, _, seeds, _) = &tree;
         if noise_scale.is_some() {
             for (node, &seed) in nodes.iter().zip(seeds) {
                 if node.trie_start != u32::MAX {
@@ -250,4 +282,30 @@ fn stochastic_selector_tree_matches_across_backends_and_seeds_by_depth() {
             }
         }
     }
+}
+
+#[uzu_test]
+fn selector_tree_grows_by_calibrated_chances_and_reports_draft_probabilities() {
+    // Row 0's best candidate is far ahead, row 1 is flat over 4 candidates. By draft probability the best
+    // candidate's child (0.88 * 0.25 = 0.22) outranks row 0's second candidate (0.12); once position 1's intercept
+    // makes deeper children unlikely, the second candidate wins.
+    let mut lattice = plain_lattice(2, 4);
+    lattice.candidate_logits = vec![0.0, -2.0, -8.0, -8.0, 0.0, 0.0, 0.0, 0.0];
+    let shape = |calibration| TreeShape {
+        budget: 3,
+        max_depth: 3,
+        max_children: 4,
+        noise_scale: None,
+        calibration,
+    };
+    let (nodes, tokens, _, draft_probs) = on_all_backends(&lattice, 9, &shape(IDENTITY));
+    assert_eq!((&tokens[..3], nodes[2].height), (&[9, 1, 11][..], 2));
+    assert_eq!(draft_probs[0], -1.0);
+    assert!((draft_probs[1] - 0.8803).abs() < 1e-3, "{}", draft_probs[1]);
+    assert!((draft_probs[2] - 0.25).abs() < 1e-3, "{}", draft_probs[2]);
+
+    let mut calibration = IDENTITY;
+    calibration[2] = -6.0;
+    let (nodes, tokens, _, _) = on_all_backends(&lattice, 9, &shape(calibration));
+    assert_eq!((&tokens[..3], nodes[2].height), (&[9, 1, 2][..], 1));
 }

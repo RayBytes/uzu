@@ -12,6 +12,8 @@ using namespace uzu::trie;
 #define SELECTOR_MAX_NODES 64
 #define SELECTOR_MAX_CANDIDATES 32
 #define SELECTOR_MAX_RANK 512
+// Proposal positions with their own calibration intercept (speculators/selector_calibration.rs POSITIONS).
+#define SELECTOR_CALIBRATED_POSITIONS 15
 #define SELECTOR_NO_NODE 0xffffffffu
 
 METAL_FUNC uint64_t selector_prng_derive(uint64_t seed, uint64_t index) {
@@ -32,6 +34,12 @@ METAL_FUNC uint64_t selector_prng_derive(uint64_t seed, uint64_t index) {
 // the temperature `noise_scale`: the sampler draws argmax(l / T + G) = argmax(l + T G)). The tree then takes, best
 // first, the frontier child whose path has the highest summed log-probability, normalized over each node's
 // candidates, until it holds `budget` nodes. Children of a node keep their selection order in the trie.
+//
+// A child's draft probability q among its parent's candidates is calibrated to the chance that the target accepts
+// it where it accepted the parent, `logit(p) = calibration[0] * logit(q) + calibration[1 + position]` at its proposal
+// position (its parent's depth), and paths grow best first by their summed log-chances: the expected number of
+// tokens the target accepts. `draft_probs` receives each node's q by preorder index, -1 for the root and padding,
+// which label the calibration's next fit.
 PUBLIC KERNEL(DFlash2SelectorTree)(
     const device uint* candidate_ids,
     const device float* candidate_logits,
@@ -39,9 +47,11 @@ PUBLIC KERNEL(DFlash2SelectorTree)(
     const device bfloat* predecessor_codebook,
     const device bfloat* successor_codebook,
     const device uint* root_token,
+    const device float* calibration,
     device TrieNode* nodes,
     device uint* token_ids,
     device uint64_t* seeds OPTIONAL(stochastic),
+    device float* draft_probs,
     constant const uint& rows,
     constant const uint& top_k,
     constant const uint& rank,
@@ -61,6 +71,8 @@ PUBLIC KERNEL(DFlash2SelectorTree)(
     threadgroup uint node_child_count[SELECTOR_MAX_NODES],
     threadgroup uint child_tokens[SELECTOR_MAX_NODES * SELECTOR_MAX_CANDIDATES],
     threadgroup float child_logprobs[SELECTOR_MAX_NODES * SELECTOR_MAX_CANDIDATES],
+    threadgroup float child_draft_logprobs[SELECTOR_MAX_NODES * SELECTOR_MAX_CANDIDATES],
+    threadgroup float node_draft_logprobs[SELECTOR_MAX_NODES],
     threadgroup float context[SELECTOR_MAX_RANK],
     threadgroup float scores[SELECTOR_MAX_CANDIDATES],
     threadgroup uint& node_count,
@@ -69,6 +81,14 @@ PUBLIC KERNEL(DFlash2SelectorTree)(
   const uint lane = tid % METAL_SIMD_SIZE;
   const uint simdgroup = tid / METAL_SIMD_SIZE;
   const uint children_cap = min(max_children, top_k);
+  // log p of a draft log-probability at a proposal position, by the calibration.
+  auto calibrated = [&](float draft_logprob, uint position) -> float {
+    const float q = clamp(exp(draft_logprob), 1.0e-6f, 1.0f - 1.0e-6f);
+    const float z = calibration[0] * log(q / (1.0f - q)) +
+                    calibration[1 + min(position, uint(SELECTOR_CALIBRATED_POSITIONS - 1))];
+    // log(sigmoid(z)), stably.
+    return z > 0.0f ? -log(1.0f + exp(-z)) : z - log(1.0f + exp(z));
+  };
 
   auto expand = [&](uint node) {
     const uint depth = node_depths[node];
@@ -124,8 +144,10 @@ PUBLIC KERNEL(DFlash2SelectorTree)(
         for (uint k = 1; k < top_k; k++) {
           best = scores[k] > scores[best] ? k : best;
         }
+        const float draft_logprob = scores[best] - log_total;
         child_tokens[node * SELECTOR_MAX_CANDIDATES + child] = candidate_ids[depth * top_k + best];
-        child_logprobs[node * SELECTOR_MAX_CANDIDATES + child] = scores[best] - log_total;
+        child_draft_logprobs[node * SELECTOR_MAX_CANDIDATES + child] = draft_logprob;
+        child_logprobs[node * SELECTOR_MAX_CANDIDATES + child] = calibrated(draft_logprob, depth);
         scores[best] = -INFINITY;
       }
       node_child_count[node] = children_cap;
@@ -139,6 +161,7 @@ PUBLIC KERNEL(DFlash2SelectorTree)(
     node_parents[0] = SELECTOR_NO_NODE;
     node_depths[0] = 0;
     node_logprobs[0] = 0.0f;
+    node_draft_logprobs[0] = 0.0f;
     node_count = 1;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -167,6 +190,7 @@ PUBLIC KERNEL(DFlash2SelectorTree)(
         node_parents[count] = best_node;
         node_depths[count] = node_depths[best_node] + 1;
         node_logprobs[count] = best_logprob;
+        node_draft_logprobs[count] = child_draft_logprobs[best_node * SELECTOR_MAX_CANDIDATES + next];
         node_next_child[best_node] = next + 1;
         node_count = count + 1;
       }
@@ -209,6 +233,7 @@ PUBLIC KERNEL(DFlash2SelectorTree)(
           parent == SELECTOR_NO_NODE ? -1 : int(flat[parent]),
       };
       token_ids[index] = node_tokens[node];
+      draft_probs[index] = node == 0 ? -1.0f : exp(node_draft_logprobs[node]);
       if (stochastic) {
         seeds[index] = selector_prng_derive(prng_seed, uint64_t(root_position) + depth);
       }
@@ -217,6 +242,7 @@ PUBLIC KERNEL(DFlash2SelectorTree)(
   for (uint index = count + tid; index < budget; index += SELECTOR_THREADS) {
     nodes[index] = TrieNode{0xffffffffu, 0, 0, -1};
     token_ids[index] = 0;
+    draft_probs[index] = -1.0f;
     if (stochastic) {
       seeds[index] = 0;
     }

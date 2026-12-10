@@ -37,6 +37,7 @@ use crate::{
         weaver::{EncodedWeaverTree, Weaver, WeaverCandidates, WeaverEncodeError, WeaverNewError, WeaverTreeShape},
     },
     safetensors::{ParameterLoader, ParameterLoaderError},
+    speculators::selector_calibration::{SelectorCalibration, tree_labels},
     utils::file,
 };
 
@@ -112,6 +113,30 @@ pub struct TreeProposal<B: Backend> {
     pub token_ids: B::GlobalGpuBuffer,
     /// Present iff sampling is stochastic.
     pub seeds: Option<B::GlobalGpuBuffer>,
+    /// Present for a selector tree, whose calibration learns from the target's walk of it.
+    pub feedback: Option<SelectorFeedback<B>>,
+}
+
+/// A selector tree's draft probabilities, which label its calibration once the target has walked the tree.
+pub struct SelectorFeedback<B: Backend> {
+    draft_probs: B::GlobalGpuBuffer,
+    stochastic: bool,
+    calibration: Arc<SelectorCalibration>,
+}
+
+impl<B: Backend> SelectorFeedback<B> {
+    /// Labels the calibration with the tree's `nodes` (as the trie copied out) and the flat indices of the path
+    /// the target accepted, from the root.
+    pub async fn observe(
+        &self,
+        context: &B::Context,
+        nodes: &[GpuTrieNode],
+        accepted: &[u32],
+    ) -> Result<(), B::Error> {
+        let draft_probs = context.copyout::<f32>(&self.draft_probs).await?;
+        self.calibration.observe(self.stochastic, &tree_labels(nodes, &draft_probs, accepted));
+        Ok(())
+    }
 }
 
 /// A draft whose tree is still to be proposed.
@@ -154,6 +179,7 @@ pub struct DFlashTfmSpeculator<B: Backend> {
     dflash: DFlash<B>,
     weaver: Option<Weaver<B>>,
     selector: Option<DFlash2Selector<B>>,
+    calibration: Arc<SelectorCalibration>,
     confidence_head: Option<ConfidenceHead<B>>,
     sampling: Sampling<B>,
     linearize_chain: [<B::Kernels as Kernels>::LinearizeChainKernel; 2],
@@ -305,6 +331,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             dflash,
             weaver,
             selector,
+            calibration: Arc::default(),
             confidence_head,
             sampling,
             linearize_chain,
@@ -616,6 +643,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         };
 
         let prng_seed = prng.seed();
+        let mut feedback = None;
         match &source {
             ProposalSource::Argmax {
                 sampled,
@@ -674,21 +702,30 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                         noise_scale: temperature.unwrap_or(1.0),
                     },
                 };
+                let mut draft_probs =
+                    context.create_buffer_gpu(budget as usize * size_of::<f32>()).map_err(DFlashTreeError::Backend)?;
                 selector.encode_tree(
                     &draft.dflash_output.draft_hidden,
                     &draft.dflash_output.logits,
                     target_output_token,
                     &Self::selector_shape(&shape, draft.dflash_depth),
                     &sampling,
+                    &self.calibration.acceptance(with_seeds),
                     prng_seed,
                     root_position,
                     SelectorTreeOutputs {
                         nodes: &mut nodes,
                         token_ids: &mut token_ids,
                         seeds: seeds.as_mut(),
+                        draft_probs: &mut draft_probs,
                     },
                     command_buffer,
                 )?;
+                feedback = Some(SelectorFeedback {
+                    draft_probs,
+                    stochastic: with_seeds,
+                    calibration: self.calibration.clone(),
+                });
             },
         }
 
@@ -698,6 +735,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             topology: BatchTopology::trie(nodes, budget, is_flat),
             token_ids,
             seeds,
+            feedback,
         })
     }
 }

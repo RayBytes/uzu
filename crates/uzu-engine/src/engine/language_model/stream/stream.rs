@@ -30,6 +30,7 @@ use crate::{
         state::LanguageModelState,
         stream::{LanguageModelInput, LanguageModelStreamError, LanguageModelStreamOptions},
     },
+    speculators::dflash_tfm::SelectorFeedback,
     trie,
     utils::{
         size_for_shape::size_for_shape,
@@ -60,6 +61,7 @@ enum GenerationJob<B: Backend> {
         batch_dim: BatchTopology<B>,
         input_token_ids: Option<B::GlobalGpuBuffer>,
         trie_cpu: Option<(Vec<TrieNodeGpu>, Vec<u32>)>,
+        selector_feedback: Option<SelectorFeedback<B>>,
         hidden_features: Box<[B::ScratchBuffer]>,
         capture_span: Option<CaptureMatcherSpan>,
         pendings: Box<[<<B as Backend>::CommandBuffer as CommandBuffer>::Pending]>,
@@ -126,6 +128,7 @@ impl<B: Backend> GenerationJob<B> {
                 batch_dim,
                 input_token_ids,
                 trie_cpu,
+                selector_feedback,
                 hidden_features,
                 capture_span,
                 pendings,
@@ -157,6 +160,12 @@ impl<B: Backend> GenerationJob<B> {
 
                     let (accepted_token_indicies, accepted_input_token_ids, accepted_output_token_ids) =
                         trie::accept(&trie_nodes, &output_tokens, &input_tokens, grammar)?;
+                    if let Some(feedback) = &selector_feedback {
+                        feedback
+                            .observe(context, &trie_nodes, &accepted_token_indicies)
+                            .await
+                            .map_err(LanguageModelStreamError::Backend)?;
+                    }
 
                     output_tokens = accepted_output_token_ids;
                     Some((accepted_token_indicies, accepted_input_token_ids))
@@ -556,6 +565,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             batch_dim,
             input_token_ids: None,
             trie_cpu: None,
+            selector_feedback: None,
             hidden_features: decoder_output.hidden_features,
             capture_span: None,
             pendings: pendings.into_boxed_slice(),
@@ -582,7 +592,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
         let mut cpu_token = None;
         let mut trie_cpu = None;
         let mut tree_draft = None;
-        let (batch_dim, token_ids, trie_seeds, mut speculator_pendings) = if self.propose_trie
+        let (batch_dim, token_ids, trie_seeds, selector_feedback, mut speculator_pendings) = if self.propose_trie
             && let Some(speculator) = &self.model.speculator
             && let Some(shape) = speculator.make_shape(
                 self.model_state.max_context_length.map(|max_context_length| max_context_length - context_length),
@@ -646,7 +656,13 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             let trie_pending = command_buffer.end_encoding().submit();
             command_buffer = self.start_recording(&format!("decode {round} (forward pass)"))?;
 
-            (proposal.topology, proposal.token_ids, proposal.seeds, Some([draft_pending, trie_pending]))
+            (
+                proposal.topology,
+                proposal.token_ids,
+                proposal.seeds,
+                proposal.feedback,
+                Some([draft_pending, trie_pending]),
+            )
         } else {
             let batch_dim = BatchTopology::flat(1);
             let context = command_buffer.context();
@@ -673,7 +689,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
 
             command_buffer.encode_copy(last_job.output_tokens_buffer().subrange(token_range), &mut token_ids);
 
-            (batch_dim, token_ids, None, None)
+            (batch_dim, token_ids, None, None, None)
         };
 
         if let (Some(accept_len), GenerationJob::Resolved(resolved)) = (target_accept_len, &last_job) {
@@ -928,6 +944,7 @@ impl<'a, B: Backend> StreamEnqueuer<'a, B> {
             batch_dim,
             input_token_ids: Some(token_ids),
             trie_cpu,
+            selector_feedback,
             hidden_features: decoder_output.hidden_features,
             capture_span,
             pendings: pendings.into_boxed_slice(),

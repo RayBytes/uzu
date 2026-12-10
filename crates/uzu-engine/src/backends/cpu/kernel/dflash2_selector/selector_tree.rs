@@ -19,13 +19,25 @@ fn prng_derive(
     hash
 }
 
+/// Proposal positions with their own calibration intercept (speculators/selector_calibration.rs POSITIONS).
+const CALIBRATED_POSITIONS: usize = 15;
+
+struct SelectorChild {
+    token: u32,
+    /// Its draft log-probability among its parent's candidates.
+    draft_logprob: f32,
+    /// The log of its calibrated chance that the target accepts it.
+    logprob: f32,
+}
+
 struct SelectorNode {
     token: u32,
     parent: Option<usize>,
     depth: u32,
     logprob: f32,
-    /// The node's candidate children, best first, as (token, log-probability over its candidates).
-    children: Box<[(u32, f32)]>,
+    draft_logprob: f32,
+    /// The node's candidate children, best first.
+    children: Box<[SelectorChild]>,
     next_child: usize,
 }
 
@@ -38,9 +50,11 @@ pub fn dflash2_selector_tree(
     predecessor_codebook: *const bf16,
     successor_codebook: *const bf16,
     root_token: *const u32,
+    calibration: *const f32,
     nodes: *mut TrieNode,
     token_ids: *mut u32,
     #[optional(stochastic)] seeds: Option<*mut u64>,
+    draft_probs: *mut f32,
     rows: u32,
     top_k: u32,
     rank: u32,
@@ -59,7 +73,20 @@ pub fn dflash2_selector_tree(
     let row =
         |pointer: *const bf16, index: usize| unsafe { std::slice::from_raw_parts(pointer.add(index * rank), rank) };
 
-    let expand = |token: u32, depth: u32| -> Box<[(u32, f32)]> {
+    let calibration = unsafe { std::slice::from_raw_parts(calibration, 1 + CALIBRATED_POSITIONS) };
+    let calibrated = |draft_logprob: f32, position: u32| {
+        let q = draft_logprob.exp().clamp(1.0e-6, 1.0 - 1.0e-6);
+        let z =
+            calibration[0] * (q / (1.0 - q)).ln() + calibration[1 + (position as usize).min(CALIBRATED_POSITIONS - 1)];
+        // log(sigmoid(z)), stably.
+        if z > 0.0 {
+            -(1.0 + (-z).exp()).ln()
+        } else {
+            z - (1.0 + z.exp()).ln()
+        }
+    };
+
+    let expand = |token: u32, depth: u32| -> Box<[SelectorChild]> {
         if depth + 1 >= max_depth || depth >= rows || children_cap == 0 {
             return Box::new([]);
         }
@@ -88,7 +115,14 @@ pub fn dflash2_selector_tree(
         // Stable on ties, so equal scores keep candidate order like the Metal selection sort.
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
         ranked.truncate(children_cap);
-        ranked.into_boxed_slice()
+        ranked
+            .into_iter()
+            .map(|(token, draft_logprob)| SelectorChild {
+                token,
+                draft_logprob,
+                logprob: calibrated(draft_logprob, depth),
+            })
+            .collect()
     };
 
     let root = unsafe { *root_token };
@@ -97,6 +131,7 @@ pub fn dflash2_selector_tree(
         parent: None,
         depth: 0,
         logprob: 0.0,
+        draft_logprob: 0.0,
         children: expand(root, 0),
         next_child: 0,
     }];
@@ -105,7 +140,7 @@ pub fn dflash2_selector_tree(
             .iter()
             .enumerate()
             .filter_map(|(index, node)| {
-                node.children.get(node.next_child).map(|&(_, logprob)| (index, node.logprob + logprob))
+                node.children.get(node.next_child).map(|child| (index, node.logprob + child.logprob))
             })
             .fold(None, |best: Option<(usize, f32)>, candidate| match best {
                 Some((_, best_logprob)) if candidate.1 <= best_logprob => best,
@@ -114,7 +149,8 @@ pub fn dflash2_selector_tree(
         let Some((parent, logprob)) = best else {
             break;
         };
-        let (token, _) = tree[parent].children[tree[parent].next_child];
+        let child = &tree[parent].children[tree[parent].next_child];
+        let (token, draft_logprob) = (child.token, child.draft_logprob);
         tree[parent].next_child += 1;
         let depth = tree[parent].depth + 1;
         tree.push(SelectorNode {
@@ -122,6 +158,7 @@ pub fn dflash2_selector_tree(
             parent: Some(parent),
             depth,
             logprob,
+            draft_logprob,
             children: expand(token, depth),
             next_child: 0,
         });
@@ -151,6 +188,11 @@ pub fn dflash2_selector_tree(
                 parent: node.parent.map_or(-1, |parent| flat[parent] as i32),
             };
             *token_ids.add(position) = node.token;
+            *draft_probs.add(position) = if index == 0 {
+                -1.0
+            } else {
+                node.draft_logprob.exp()
+            };
             if let Some(seeds) = seeds {
                 *seeds.add(position) = prng_derive(prng_seed, root_position as u64 + node.depth as u64);
             }
@@ -165,6 +207,7 @@ pub fn dflash2_selector_tree(
                 parent: -1,
             };
             *token_ids.add(position) = 0;
+            *draft_probs.add(position) = -1.0;
             if let Some(seeds) = seeds {
                 *seeds.add(position) = 0;
             }
