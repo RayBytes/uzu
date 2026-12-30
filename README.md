@@ -1,6 +1,6 @@
 # uzu with DSpine2 and DFlash2 for Qwen4-35B-A3B
 
-This fork of [Mirai's uzu](https://github.com/trymirai/uzu) runs
+This is a (slop) fork of [Mirai's uzu](https://github.com/trymirai/uzu) runs
 [Tencent's DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8)
 and [Inco's DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
 on Metal. The C30 hybrid uses one drafter at a time, favoring DSpine2
