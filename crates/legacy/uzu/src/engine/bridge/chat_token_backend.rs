@@ -252,6 +252,24 @@ impl<B: Backend> BackendInstance for UzuChatTokenBackendInstance<B> {
 }
 
 impl<B: Backend> ChatTokenBackendInstance for UzuChatTokenBackendInstance<B> {
+    fn rewind_prefix(
+        &self,
+        state: &mut dyn State,
+        prompt: &[u64],
+    ) -> Option<usize> {
+        let state = (state as &mut dyn Any).downcast_mut::<UzuChatTokenBackendInstanceState<B>>()?;
+        let n = state.value.get_mut().rewind_prefix(prompt)?;
+        // A retry would have created a fresh session with a fresh default
+        // seed. Keep that behavior, including custom per-request overrides.
+        state.sampling_seed = match &self.config.sampling_seed {
+            SamplingSeed::Default {} => rand::random(),
+            SamplingSeed::Custom {
+                seed,
+            } => *seed as u64,
+        };
+        Some(n)
+    }
+
     fn with_config(
         &self,
         config: ChatConfig,

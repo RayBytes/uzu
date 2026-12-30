@@ -99,6 +99,7 @@ impl<B: Backend> Mlp<B> for DenseMlp<B> {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
+        _trie: Option<&B::GlobalGpuBuffer>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("mlp (dense)");

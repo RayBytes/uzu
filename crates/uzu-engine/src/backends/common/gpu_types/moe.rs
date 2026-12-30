@@ -8,6 +8,16 @@ pub enum MoeExpertFormat {
     MiraiM,
     MiraiS,
     Nvfp4,
+    // Q5_K_M has Q5_K gate/up, mixed Q5_K / Q6_K down and Q8_0 shared experts.
+    GgufQ5K,
+    GgufQ6K,
+    GgufQ8,
+}
+
+impl MoeExpertFormat {
+    pub fn is_gguf(self) -> bool {
+        matches!(self, Self::GgufQ5K | Self::GgufQ6K | Self::GgufQ8)
+    }
 }
 
 #[repr(C)]

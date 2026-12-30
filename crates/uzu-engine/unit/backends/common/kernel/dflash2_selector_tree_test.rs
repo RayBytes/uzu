@@ -30,6 +30,8 @@ struct Lattice {
     successor_codebook: Vec<f32>,
     /// The token of each logit column; the identity unless a test permutes it.
     column_tokens: Option<Vec<u32>>,
+    physical_successors: bool,
+    q8: bool,
 }
 
 impl Lattice {
@@ -43,6 +45,11 @@ struct TreeShape {
     max_depth: u32,
     max_children: u32,
     noise_scale: Option<f32>,
+    noise_decay: f32,
+    noise_cap: f32,
+    transition_gain: f32,
+    min_path: f32,
+    repeat_cost: f32,
     /// The slope, then each proposal position's intercept.
     calibration: [f32; PARAMETERS],
 }
@@ -65,20 +72,41 @@ fn run<B: Backend>(
     lattice: &Lattice,
     root: u32,
     shape: &TreeShape,
+    params: &[f32],
+    branch_floor: f32,
+    portfolio: bool,
 ) -> Tree {
     let context = create_context::<B>();
     let stochastic = shape.noise_scale.is_some();
-    let kernel =
-        <<B as Backend>::Kernels as Kernels>::DFlash2SelectorTreeKernel::new(&context, stochastic).expect("kernel");
+    let kernel = <<B as Backend>::Kernels as Kernels>::DFlash2SelectorTreeKernel::new(
+        &context,
+        stochastic,
+        lattice.q8,
+        params.len() == 317,
+        portfolio,
+    )
+    .expect("kernel");
     let candidate_ids = create_buffer_with_data::<B, u32>(&context, &lattice.candidate_ids);
     let candidate_logits = create_buffer_with_data::<B, f32>(&context, &lattice.candidate_logits);
     let selector_hidden = create_buffer_with_data::<B, bf16>(&context, &bf16s(&lattice.selector_hidden));
-    let predecessor = create_buffer_with_data::<B, bf16>(&context, &bf16s(&lattice.predecessor_codebook));
-    let successor = create_buffer_with_data::<B, bf16>(&context, &bf16s(&lattice.successor_codebook));
+    let book = |values: &[f32]| {
+        if !lattice.q8 {
+            return create_buffer_with_data::<B, bf16>(&context, &bf16s(values));
+        }
+        let mut bytes = Vec::new();
+        for row in values.chunks_exact(lattice.rank as usize) {
+            bytes.extend(row.iter().map(|&x| (x * 8.) as i8 as u8));
+            bytes.extend(bf16::from_f32(0.125).to_le_bytes());
+        }
+        create_buffer_with_data::<B, u8>(&context, &bytes)
+    };
+    let predecessor = book(&lattice.predecessor_codebook);
+    let successor = book(&lattice.successor_codebook);
     let column_tokens = lattice.column_tokens.clone().unwrap_or_else(|| (0..lattice.vocab_size).collect());
     let column_tokens = create_buffer_with_data::<B, u32>(&context, &column_tokens);
     let root_token = create_buffer_with_data::<B, u32>(&context, &[root]);
     let calibration = create_buffer_with_data::<B, f32>(&context, &shape.calibration);
+    let depth_params = create_buffer_with_data::<B, f32>(&context, params);
     let budget = shape.budget as usize;
     let mut nodes = create_buffer::<B, u32>(&context, budget * size_of::<TrieNode>() / size_of::<u32>());
     let mut token_ids = create_buffer::<B, u32>(&context, budget);
@@ -103,10 +131,19 @@ fn run<B: Backend>(
         lattice.top_k,
         lattice.rank,
         lattice.vocab_size,
+        u32::from(lattice.physical_successors),
         shape.budget,
         shape.max_depth,
         shape.max_children,
-        shape.noise_scale.unwrap_or(0.0),
+        &depth_params,
+        if matches!(params.len(), 109 | 317) {
+            0.5
+        } else {
+            0.0
+        },
+        branch_floor,
+        shape.min_path.ln(),
+        (shape.min_path * shape.repeat_cost).ln(),
         PRNG_SEED,
         ROOT_POSITION,
         &mut command_buffer,
@@ -125,9 +162,33 @@ fn on_all_backends(
     root: u32,
     shape: &TreeShape,
 ) -> Tree {
+    let params = (0..lattice.rows())
+        .flat_map(|d| {
+            [
+                shape.noise_scale.unwrap_or(0.) / (1. + shape.noise_decay * d as f32),
+                shape.transition_gain,
+                -f32::MAX,
+                shape.noise_cap,
+            ]
+        })
+        .collect::<Vec<_>>();
+    with_depth_params(lattice, root, shape, &params, 0.)
+}
+
+fn with_depth_params(
+    lattice: &Lattice,
+    root: u32,
+    shape: &TreeShape,
+    params: &[f32],
+    branch_floor: f32,
+) -> Tree {
+    assert!(
+        params.len() == 4 * lattice.rows() as usize
+            || (matches!(params.len(), 109 | 317) && lattice.rows() == 7 && lattice.top_k == 32)
+    );
     let mut trees = Vec::new();
     for_each_backend!(|B| {
-        trees.push(run::<B>(lattice, root, shape));
+        trees.push(run::<B>(lattice, root, shape, params, branch_floor, false));
     });
     let (first, rest) = trees.split_first().expect("at least one backend");
     for other in rest {
@@ -157,6 +218,8 @@ fn plain_lattice(
         predecessor_codebook: vec![0.0; (vocab_size * rank) as usize],
         successor_codebook: vec![0.0; (vocab_size * rank) as usize],
         column_tokens: None,
+        physical_successors: false,
+        q8: false,
     }
 }
 
@@ -179,6 +242,49 @@ fn assert_well_formed(tree: &Tree) {
 }
 
 #[uzu_test]
+fn c31_compact_reuses_padding_and_preserves_selector_feedback() {
+    let mut lattice = plain_lattice(7, 32);
+    lattice.candidate_ids = (0..7 * 32).map(|i| 1 + i % 32).collect();
+    lattice.candidate_logits.fill(0.);
+    lattice.candidate_logits[..32].fill(-30.);
+    lattice.candidate_logits[..3].copy_from_slice(&[0.81f32.ln(), 0.10f32.ln(), 0.09f32.ln()]);
+    let shape = TreeShape {
+        budget: 8,
+        max_depth: 8,
+        max_children: 4,
+        noise_scale: Some(0.),
+        noise_decay: 0.,
+        noise_cap: 4.,
+        transition_gain: 1.,
+        min_path: 0.12,
+        repeat_cost: 1.,
+        calibration: IDENTITY,
+    };
+    let params = [[0., 1., -f32::MAX, 4.]; 7];
+    for_each_backend!(|B| {
+        for enabled in [false, true] {
+            let tree = run::<B>(&lattice, 42, &shape, params.as_flattened(), 0., enabled);
+            assert_well_formed(&tree);
+            let (nodes, ids, seeds, probs) = tree;
+            let live = if enabled {
+                3
+            } else {
+                2
+            };
+            assert_eq!(nodes[0].trie_end as usize + 1, live);
+            assert_eq!(&ids[..live], &[42, 1, 2][..live]);
+            for i in 1..live {
+                assert_eq!(nodes[i].parent, 0);
+                assert_eq!(seeds[i], PRng::new(PRNG_SEED).derive(u64::from(ROOT_POSITION) + 1));
+                assert!((probs[i] - [0., 0.81, 0.10][i]).abs() < 1e-5);
+            }
+            assert!(seeds[live..].iter().all(|&s| s == 0));
+            assert!(probs[live..].iter().all(|&q| q == -1.));
+        }
+    });
+}
+
+#[uzu_test]
 fn selector_tree_of_one_child_a_node_is_the_argmax_chain() {
     let lattice = plain_lattice(3, 4);
     let tree = on_all_backends(
@@ -189,6 +295,11 @@ fn selector_tree_of_one_child_a_node_is_the_argmax_chain() {
             max_depth: 4,
             max_children: 1,
             noise_scale: None,
+            noise_decay: 0.0,
+            noise_cap: f32::MAX,
+            transition_gain: 1.0,
+            min_path: 0.0,
+            repeat_cost: 1.0,
             calibration: IDENTITY,
         },
     );
@@ -214,6 +325,11 @@ fn selector_tree_grows_best_first_by_summed_log_probabilities() {
             max_depth: 3,
             max_children: 4,
             noise_scale: None,
+            noise_decay: 0.0,
+            noise_cap: f32::MAX,
+            transition_gain: 1.0,
+            min_path: 0.0,
+            repeat_cost: 1.0,
             calibration: IDENTITY,
         },
     );
@@ -240,6 +356,11 @@ fn selector_transition_depends_on_the_predecessor() {
             max_depth: 3,
             max_children: 2,
             noise_scale: None,
+            noise_decay: 0.0,
+            noise_cap: f32::MAX,
+            transition_gain: 1.0,
+            min_path: 0.0,
+            repeat_cost: 1.0,
             calibration: IDENTITY,
         },
     );
@@ -257,7 +378,7 @@ fn selector_transition_depends_on_the_predecessor() {
 #[uzu_test]
 fn stochastic_selector_tree_matches_across_backends_and_seeds_by_depth() {
     let mut rng = SmallRng::seed_from_u64(7);
-    let (rows, top_k, rank, vocab_size) = (6u32, 16u32, 32u32, 1000u32);
+    let (rows, top_k, rank, vocab_size) = (7u32, 32u32, 32u32, 1000u32);
     let lattice = Lattice {
         vocab_size,
         rank,
@@ -269,19 +390,73 @@ fn stochastic_selector_tree_matches_across_backends_and_seeds_by_depth() {
         predecessor_codebook: (0..vocab_size * rank).map(|_| rng.random_range(-2..=2) as f32 * 0.25).collect(),
         successor_codebook: (0..vocab_size * rank).map(|_| rng.random_range(-2..=2) as f32 * 0.25).collect(),
         column_tokens: None,
+        physical_successors: false,
+        q8: false,
     };
-    for (budget, max_children, noise_scale) in [(16, 4, None), (24, 3, Some(0.7)), (64, 8, Some(1.0))] {
+    for (budget, max_children, noise_scale, noise_decay) in
+        [(16, 4, None, 0.0), (24, 3, Some(0.7), 0.2), (64, 8, Some(1.0), 0.0)]
+    {
         let shape = TreeShape {
             budget,
             max_depth: rows + 1,
             max_children,
             noise_scale,
+            noise_decay,
+            noise_cap: if noise_decay == 0.0 {
+                f32::MAX
+            } else {
+                4.0
+            },
+            transition_gain: if noise_decay == 0.0 {
+                1.0
+            } else {
+                0.75
+            },
+            min_path: 0.0,
+            repeat_cost: 1.0,
             calibration: IDENTITY,
         };
         let tree = on_all_backends(&lattice, 999, &shape);
         assert_well_formed(&tree);
         let (nodes, _, seeds, _) = &tree;
         if noise_scale.is_some() {
+            let params = [
+                [0.65, 0.5, -99., 4.],
+                [0.65, 1., -0.5, 6.],
+                [0.5, 0.85, 0., 99.],
+                [0.5, 0.85, 0., 99.],
+                [0.15, 1., -99., 2.],
+                [0.15, 1., -99., 2.],
+                [0.15, 1., -99., 2.],
+            ];
+            let tuned = with_depth_params(&lattice, 999, &shape, params.as_flattened(), 0.);
+            assert_well_formed(&tuned);
+            let mut learned = params.as_flattened().to_vec();
+            let weights: [f32; 81] = include!("../../../../src/encodable_block/accept_weights.rs");
+            learned.extend(weights);
+            let blended = with_depth_params(&lattice, 999, &shape, &learned, 0.);
+            assert_well_formed(&blended);
+            assert_ne!(blended.1, tuned.1);
+            let mut contextual = params.as_flattened().to_vec();
+            contextual.extend((0..289).map(|k| ((k * 57 % 89) as f32 - 44.) / 60.));
+            let rescored = with_depth_params(&lattice, 999, &shape, &contextual, 0.);
+            assert_well_formed(&rescored);
+            let compact = TreeShape {
+                budget: 5,
+                max_depth: 5,
+                ..shape
+            };
+            let small = with_depth_params(&lattice, 999, &compact, &contextual, 0.);
+            assert_well_formed(&small);
+            assert_eq!(small.0.len(), 5);
+            assert_eq!(small.1[1], rescored.1[1]);
+            // Reweighting can change probabilities without changing the winning tokens.
+            assert!(tuned.3.iter().zip(&tree.3).any(|(a, b)| (a - b).abs() > 1e-4));
+            for (node, &seed) in tuned.0.iter().zip(&tuned.2) {
+                if node.trie_start != u32::MAX {
+                    assert_eq!(seed, PRng::new(PRNG_SEED).derive(ROOT_POSITION as u64 + node.height as u64));
+                }
+            }
             for (node, &seed) in nodes.iter().zip(seeds) {
                 if node.trie_start != u32::MAX {
                     assert_eq!(seed, PRng::new(PRNG_SEED).derive(ROOT_POSITION as u64 + node.height as u64));
@@ -303,6 +478,11 @@ fn selector_tree_grows_by_calibrated_chances_and_reports_draft_probabilities() {
         max_depth: 3,
         max_children: 4,
         noise_scale: None,
+        noise_decay: 0.0,
+        noise_cap: f32::MAX,
+        transition_gain: 1.0,
+        min_path: 0.0,
+        repeat_cost: 1.0,
         calibration,
     };
     let (nodes, tokens, _, draft_probs) = on_all_backends(&lattice, 9, &shape(IDENTITY));
@@ -330,9 +510,153 @@ fn selector_tree_names_columns_by_their_tokens() {
             max_depth: 3,
             max_children: 1,
             noise_scale: None,
+            noise_decay: 0.0,
+            noise_cap: f32::MAX,
+            transition_gain: 1.0,
+            min_path: 0.0,
+            repeat_cost: 1.0,
             calibration: IDENTITY,
         },
     );
     // Rows' best columns are 1 and 11, so the chain is 5, then tokens 62 and 52.
     assert_eq!(&tokens[..3], &[5, 62, 52]);
+}
+
+#[uzu_test]
+fn compact_selector_keeps_logical_tokens_and_seeds() {
+    let mut lattice = plain_lattice(1, 2);
+    lattice.column_tokens = Some(vec![0, 61, 52]);
+    let rank = lattice.rank as usize;
+    lattice.selector_hidden[0] = 1.0;
+    lattice.predecessor_codebook[63 * rank] = 1.0;
+    lattice.successor_codebook[52 * rank] = 8.0;
+    let shape = TreeShape {
+        budget: 3,
+        max_depth: 2,
+        max_children: 2,
+        noise_scale: Some(0.4),
+        noise_decay: 0.0,
+        noise_cap: 4.0,
+        transition_gain: 1.0,
+        min_path: 0.0,
+        repeat_cost: 1.0,
+        calibration: IDENTITY,
+    };
+    let full = on_all_backends(&lattice, 63, &shape);
+    lattice.physical_successors = true;
+    lattice.successor_codebook = vec![0.0; 3 * rank];
+    lattice.successor_codebook[2 * rank] = 8.0;
+    let compact = on_all_backends(&lattice, 63, &shape);
+    assert_eq!(compact.1, [63, 52, 61]);
+    assert_eq!(full.1, compact.1);
+    assert_eq!(full.2, compact.2);
+    assert_eq!(full.3, compact.3);
+    // Two negative bytes must give the same positive transition. The root
+    // is intentionally outside the three-entry physical successor table.
+    lattice.q8 = true;
+    lattice.predecessor_codebook[63 * rank] = -1.0;
+    lattice.successor_codebook[2 * rank] = -8.0;
+    let packed = on_all_backends(&lattice, 63, &shape);
+    assert_eq!(packed.1, compact.1);
+    assert_eq!(packed.2, compact.2);
+    assert_eq!(packed.3, compact.3);
+}
+
+#[uzu_test]
+fn sampled_transition_weight_does_not_change_greedy_or_seeds() {
+    let mut lattice = plain_lattice(1, 2);
+    let rank = lattice.rank as usize;
+    lattice.selector_hidden[0] = 1.0;
+    lattice.predecessor_codebook[9 * rank] = 1.0;
+    lattice.successor_codebook[2 * rank] = 1.25;
+    let mut shape = TreeShape {
+        budget: 2,
+        max_depth: 2,
+        max_children: 1,
+        noise_scale: Some(0.0),
+        noise_decay: 0.2,
+        noise_cap: 4.0,
+        transition_gain: 1.0,
+        min_path: 0.0,
+        repeat_cost: 1.0,
+        calibration: IDENTITY,
+    };
+    // The second candidate scores -1 + gain * 1.25 against zero for the first.
+    let original = on_all_backends(&lattice, 9, &shape);
+    assert_eq!(original.1[1], 2);
+    shape.transition_gain = 0.75;
+    let tuned = on_all_backends(&lattice, 9, &shape);
+    assert_eq!(tuned.1[1], 1);
+    assert_eq!(tuned.2, original.2);
+    shape.noise_scale = None;
+    assert_eq!(on_all_backends(&lattice, 9, &shape).1[1], 2);
+}
+
+#[uzu_test]
+fn sampled_branch_floor_retains_prefix_and_compacts_siblings() {
+    let mut lattice = plain_lattice(3, 4);
+    let shape = TreeShape {
+        budget: 8,
+        max_depth: 4,
+        max_children: 4,
+        noise_scale: Some(0.),
+        noise_decay: 0.,
+        noise_cap: 4.,
+        transition_gain: 1.,
+        min_path: 0.,
+        repeat_cost: 1.,
+        calibration: IDENTITY,
+    };
+    let params = [[0., 1., -99., 4.]; 3];
+    // Token 21 repeats the root: p^3 = .267 clears .45 * .5. Its parent
+    // misses the .5 floor but must survive, while root's second child does not.
+    let tree = with_depth_params(&lattice, 21, &shape, params.as_flattened(), 0.5);
+    assert_well_formed(&tree);
+    assert_eq!(tree.1, [21, 1, 11, 21, 0, 0, 0, 0]);
+    assert_eq!(tree.0[0].trie_end, 3);
+    assert!(tree.2[4..].iter().all(|&v| v == 0));
+    // Keep a later sibling while dropping the lower-value end of the first subtree.
+    lattice.candidate_ids[1] = 9;
+    let t = with_depth_params(&lattice, 9, &shape, params.as_flattened(), 0.5);
+    assert_well_formed(&t);
+    // Token 11 occurs under both root children before pruning. Only its
+    // higher-probability occurrence clears the discounted threshold.
+    assert_eq!(t.1, [9, 1, 11, 9, 0, 0, 0, 0]);
+    assert_eq!(t.0[1].trie_end, 2);
+    assert_eq!(t.0[3].parent, 0);
+}
+
+#[uzu_test]
+fn sampled_selector_prunes_by_path_not_local_probability() {
+    let lattice = plain_lattice(3, 4);
+    let mut shape = TreeShape {
+        budget: 8,
+        max_depth: 4,
+        max_children: 4,
+        noise_scale: Some(0.0),
+        noise_decay: 0.2,
+        noise_cap: 4.0,
+        transition_gain: 0.75,
+        min_path: 0.35,
+        repeat_cost: 1.0,
+        calibration: IDENTITY,
+    };
+    let tree = on_all_backends(&lattice, 9, &shape);
+    assert_well_formed(&tree);
+    // p = 0.644, p^2 = 0.415, p^3 = 0.267. No sibling reaches 0.35.
+    assert_eq!(tree.0[0].trie_end, 2);
+    assert_eq!(&tree.1[..3], &[9, 1, 11]);
+    assert!(tree.3[3..].iter().all(|p| *p == -1.0));
+    assert!(tree.2[3..].iter().all(|seed| *seed == 0));
+    shape.repeat_cost = 0.7;
+    // The third child (token 21) qualifies only when it repeats the root.
+    assert_eq!(on_all_backends(&lattice, 9, &shape).0[0].trie_end, 2);
+    let reuse = on_all_backends(&lattice, 21, &shape);
+    assert_eq!(reuse.0[0].trie_end, 3);
+    assert_eq!(&reuse.1[..4], &[21, 1, 11, 21]);
+    shape.repeat_cost = 1.0;
+    shape.min_path = 1.0;
+    assert_eq!(on_all_backends(&lattice, 9, &shape).0[0].trie_end, 1);
+    shape.noise_scale = None;
+    assert_eq!(on_all_backends(&lattice, 9, &shape).0[0].trie_end, 7);
 }

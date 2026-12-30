@@ -25,6 +25,41 @@ pub struct EmbeddingTableDisk {
     range: std::range::Range<u64>,
     num_rows: u32,
     row_size: usize,
+    gguf_q5: bool,
+    cache: parking_lot::Mutex<RowCache>,
+}
+
+/// Immutable n-gram records are much smaller than an OS page (69 bytes on Qwen4).
+/// Direct mapping bounds memory and lets a collision evict a row without invalidating a pending lookup.
+#[cfg(not(target_arch = "wasm32"))]
+struct RowCache {
+    tags: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RowCache {
+    fn new(
+        num_rows: u32,
+        row_size: usize,
+    ) -> Self {
+        const BYTES: usize = 16 * 1024 * 1024;
+        let slots = (num_rows as usize).min(BYTES / (row_size + size_of::<u32>()));
+        Self {
+            tags: vec![u32::MAX; slots],
+            bytes: vec![0; slots * row_size],
+        }
+    }
+
+    fn slot(
+        &mut self,
+        id: u32,
+        row_size: usize,
+    ) -> Option<(&mut u32, &mut [u8])> {
+        let index = (id as usize).checked_rem(self.tags.len())?;
+        let offset = index * row_size;
+        Some((&mut self.tags[index], &mut self.bytes[offset..offset + row_size]))
+    }
 }
 
 // Uninhabited type on wasm
@@ -103,6 +138,13 @@ impl EmbeddingTableDisk {
         tree: &ParameterTree<'_, B>,
         files: &mut SharedFiles,
     ) -> Result<Self, EmbeddingTableDiskError<B>> {
+        // Q5_0 stores a half, a bit plane and 16 pairs of nibbles per 32 values.
+        let gguf_q5 = tree.is_gguf("records");
+        let row_size = if gguf_q5 {
+            4 * 22
+        } else {
+            row_size
+        };
         let region = tree.claim("records", &[num_rows, row_size as u32], DataType::U8)?;
         let file = files.open(&region.path).map_err(EmbeddingTableDiskError::Open)?;
         Ok(Self {
@@ -110,6 +152,8 @@ impl EmbeddingTableDisk {
             range: region.range,
             num_rows,
             row_size,
+            gguf_q5,
+            cache: parking_lot::Mutex::new(RowCache::new(num_rows, row_size)),
         })
     }
 
@@ -137,25 +181,36 @@ pub fn start_lookup<'a>(
     let tables = query
         .iter()
         .map(|(table, ids)| {
-            let unique_indices = ids
-                .as_ref()
-                .iter()
-                .map(|&id| {
-                    let next = unique_index.len();
-                    let offset = table.offset(id);
-                    *unique_index.entry((Arc::as_ptr(&table.file).addr(), offset)).or_insert_with(|| {
-                        new_reads.push((table.file.clone(), offset, vec![0u8; table.row_size]));
-                        next
-                    })
-                })
-                .collect();
+            let ids = ids.as_ref();
+            let mut rows = vec![0; ids.len() * table.row_size];
+            let mut misses = Vec::new();
+            let mut cache = table.cache.lock();
+            for (position, &id) in ids.iter().enumerate() {
+                let offset = table.offset(id);
+                let start = position * table.row_size;
+                if let Some((tag, bytes)) = cache.slot(id, table.row_size)
+                    && *tag == id
+                {
+                    rows[start..start + table.row_size].copy_from_slice(bytes);
+                    continue;
+                }
+                let next = unique_index.len();
+                let index = *unique_index.entry((Arc::as_ptr(&table.file).addr(), offset)).or_insert_with(|| {
+                    new_reads.push((table.file.clone(), offset, vec![0u8; table.row_size]));
+                    next
+                });
+                misses.push((start, id, index));
+            }
             TableLookup {
                 table,
-                unique_indices,
+                rows,
+                misses,
             }
         })
         .collect();
-    reads.push(file::start_read_exact_at(new_reads));
+    if !new_reads.is_empty() {
+        reads.push(file::start_read_exact_at(new_reads));
+    }
     PendingLookup {
         tables,
         unique_index,
@@ -175,8 +230,9 @@ pub struct PendingLookup<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 struct TableLookup<'a> {
     table: &'a EmbeddingTableDisk,
-    /// Each id's row index in `PendingLookup::reads`.
-    unique_indices: Vec<usize>,
+    rows: Vec<u8>,
+    /// Output byte offset, n-gram id, index into the concatenated read results.
+    misses: Vec<(usize, u32, usize)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -190,16 +246,45 @@ impl PendingLookup<'_> {
         let outputs = self
             .tables
             .into_iter()
-            .map(|lookup| {
-                let mut rows = Vec::with_capacity(lookup.unique_indices.len() * lookup.table.row_size);
-                for &index in &lookup.unique_indices {
-                    rows.extend_from_slice(&unique_rows[index]);
+            .map(|mut lookup| {
+                let size = lookup.table.row_size;
+                let mut cache = lookup.table.cache.lock();
+                for (start, id, index) in lookup.misses {
+                    let row = &unique_rows[index];
+                    lookup.rows[start..start + size].copy_from_slice(row);
+                    if let Some((tag, bytes)) = cache.slot(id, size) {
+                        *tag = id;
+                        bytes.copy_from_slice(row);
+                    }
                 }
-                rows
+                drop(cache);
+                if lookup.table.gguf_q5 {
+                    decode_q5_0(&lookup.rows)
+                } else {
+                    lookup.rows
+                }
             })
             .collect();
         Ok(outputs)
     }
+}
+
+/// Keep the disk cache compressed. Only the requested PLE rows are expanded.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_q5_0(blocks: &[u8]) -> Vec<u8> {
+    use half::{bf16, f16};
+    debug_assert!(blocks.len().is_multiple_of(22));
+    let mut result = vec![0; blocks.len() / 22 * 64];
+    for (block, out) in blocks.chunks_exact(22).zip(result.chunks_exact_mut(64)) {
+        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        let high = u32::from_le_bytes(block[2..6].try_into().unwrap());
+        for (i, dst) in out.chunks_exact_mut(2).enumerate() {
+            let q = (block[6 + i % 16] >> (i / 16 * 4)) & 15;
+            let code = q | (((high >> i) & 1) as u8) << 4;
+            dst.copy_from_slice(&bf16::from_f32(d * (code as i32 - 16) as f32).to_le_bytes());
+        }
+    }
+    result
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

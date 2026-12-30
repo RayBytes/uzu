@@ -1,5 +1,24 @@
 import definitions;
 
+[[Public]] [[Kernel]] func GatherDraftFeatures(
+  Ptr<uint, Access.Read> a,
+  Ptr<uint, Access.Read> b,
+  Ptr<uint, Access.Read> c,
+  Ptr<uint, Access.Read> d,
+  Ptr<uint, Access.Read> e,
+  Ptr<uint, Access.Read> rows,
+  Ptr<uint, Access.ReadWrite> output,
+  uint blocks,
+  uint packed_rows,
+  [[Axis("blocks * 4", "128")]] uint col,
+  [[Axis("packed_rows", "1")]] uint dst,
+) {
+  let layer = dst % 5;
+  let src = rows[dst / 5] * blocks * 4 + col;
+  output[dst * blocks * 4 + col] = layer == 0 ? a[src] : layer == 1 ? b[src] :
+    layer == 2 ? c[src] : layer == 3 ? d[src] : e[src];
+}
+
 [[Public]] [[Kernel]] func MapTokenIds(
   Ptr<uint, Access.Read> ids,
   Ptr<uint, Access.Read> mapping,

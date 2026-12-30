@@ -1,10 +1,12 @@
 mod activation_test;
 mod activation_transform_test;
 mod attention;
+mod c31_test;
 mod confidence_head_test;
 mod dflash2_selector_tree_test;
 mod embedding;
 mod gated_act_mul_test;
+mod gated_residual_fused_test;
 mod gated_residual_test;
 mod gdn;
 mod linearize_tree_test;

@@ -12,6 +12,7 @@ use crate::{
             gpu_types::{
                 activation_type::ActivationType,
                 moe::{MoeExpertFormat, MoeRoutingMode, MoeWeights},
+                trie::TrieNode,
             },
             kernel::moe::{MoeExpertActivation, MoeKernel},
         },
@@ -29,6 +30,10 @@ use crate::{
 };
 
 struct MoeTestResults(Vec<bf16>);
+
+#[cfg(backend = "metal")]
+#[path = "moe_gguf_test.rs"]
+mod gguf;
 
 impl ComparableTestResults for MoeTestResults {
     fn compare(
@@ -204,6 +209,15 @@ fn run_moe_backend<B: Backend>(
     case: &MoeCase,
     data: &MoeTestData,
 ) -> Result<MoeTestResults, TestCaseError> {
+    run_moe_rows::<B>(context, case, data, None)
+}
+
+fn run_moe_rows<B: Backend>(
+    context: &B::Context,
+    case: &MoeCase,
+    data: &MoeTestData,
+    live: Option<u32>,
+) -> Result<MoeTestResults, TestCaseError> {
     let kernel = <B::Kernels as Kernels>::MoeKernel::new(
         context,
         case.model_dim,
@@ -226,7 +240,7 @@ fn run_moe_backend<B: Backend>(
     let gate = data.gate.as_ref().map(|g| create_buffer_with_data::<B, _>(context, g));
 
     let mut routed_up_weights = create_buffer_with_data::<B, _>(context, &data.routed.up_weights);
-    let routed_up = data.routed.up_params.upload::<B>(context);
+    let mut routed_up = data.routed.up_params.upload::<B>(context);
     let mut routed_down_weights = create_buffer_with_data::<B, _>(context, &data.routed.down_weights);
     let routed_down = data.routed.down_params.upload::<B>(context);
 
@@ -253,6 +267,7 @@ fn run_moe_backend<B: Backend>(
     block_on(kernel.prepare_weights(
         &mut router_weights,
         &mut routed_up_weights,
+        &mut routed_up.scales,
         &mut routed_down_weights,
         shared_up_mut,
         shared_down_mut,
@@ -294,21 +309,78 @@ fn run_moe_backend<B: Backend>(
         shared_down_zero_points: shared.as_ref().and_then(|s| s.3.zero_points.as_ref()),
         shared_down_global_scales: shared.as_ref().and_then(|s| s.3.global_scales.as_ref()),
         up_output_signs: mirai_m.then_some(&up_output_signs),
-        down_input_signs: (!nvfp4).then_some(&down_input_signs),
+        down_input_signs: (!nvfp4 && !case.expert_format.is_gguf()).then_some(&down_input_signs),
         down_output_signs: mirai_m.then_some(&down_output_signs),
         input_signs: input_signs.as_ref(),
         codebooks: codebooks.as_ref(),
     };
-    // The kernel must not depend on what an earlier dispatch left in the scratch memory it gets back from the pool.
-    for input in [&scratch_decoy, &scratch_in] {
-        kernel
-            .encode(input, weights(), &mut scratch_out, case.batch_dim, &mut cb)
-            .map_err(|e| TestCaseError::fail(format!("MoeKernel::encode failed: {e}")))?;
-    }
+    let trie = live.map(|n| {
+        let nodes = (0..case.batch_dim)
+            .map(|i| {
+                if i < n {
+                    TrieNode {
+                        trie_start: i,
+                        trie_end: n - 1,
+                        parent: i as i32 - 1,
+                        height: i,
+                    }
+                } else {
+                    TrieNode {
+                        trie_start: u32::MAX,
+                        trie_end: 0,
+                        parent: -1,
+                        height: 0,
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        create_buffer_with_data::<B, u32>(context, bytemuck::cast_slice(&nodes))
+    });
+    // Exercise cache reuse across flat and padded dispatches of the same size.
+    kernel
+        .encode(&scratch_decoy, weights(), &mut scratch_out, case.batch_dim, &mut cb)
+        .map_err(|e| TestCaseError::fail(format!("MoeKernel::encode failed: {e}")))?;
+    kernel
+        .encode_with_trie(&scratch_in, weights(), &mut scratch_out, case.batch_dim, trie.as_ref(), &mut cb)
+        .map_err(|e| TestCaseError::fail(format!("MoeKernel::encode_with_trie failed: {e}")))?;
     cb.encode_copy(&scratch_out, &mut output_global);
     submit_command_buffer(cb);
 
     Ok(MoeTestResults(buffer_to_vec::<B, bf16>(context, &output_global)))
+}
+
+#[rstest]
+#[test_attr(uzu_test)]
+#[case(8)]
+#[case(16)]
+fn test_moe_selector_padding_preserves_live_rows(#[case] batch_dim: u32) {
+    let contexts = TestContextes::new();
+    let case = MoeCase {
+        model_dim: 512,
+        hidden_dim: 128,
+        num_shared_experts: 1,
+        num_routed_total_experts: 32,
+        num_routed_active_experts: 8,
+        has_shared_gate: true,
+        has_router_bias: false,
+        routing_mode: MoeRoutingMode::Softmax,
+        weight_scale: 1.0,
+        activation: MoeExpertActivation::SWIGLU,
+        expert_format: MoeExpertFormat::MiraiM,
+        batch_dim,
+        seed: 620,
+    };
+    let data = generate_data(&case);
+    let cpu = run_moe_backend::<Cpu>(&contexts.cpu, &case, &data).unwrap();
+    for_each_non_cpu_backend!(|B| {
+        let context = create_context::<B>();
+        for live in [2, 5, batch_dim - 1, batch_dim] {
+            let mut actual = run_moe_rows::<B>(&context, &case, &data, Some(live)).unwrap();
+            let length = (live * case.model_dim) as usize;
+            actual.0.truncate(length);
+            MoeTestResults::compare(stringify!(B), &actual, &MoeTestResults(cpu.0[..length].to_vec())).unwrap();
+        }
+    });
 }
 
 fn check_case(
@@ -322,7 +394,7 @@ fn check_case(
 
 #[rstest]
 #[test_attr(uzu_test)]
-#[case::qwen4_35b_a3b_m(2048, 512, 1, 256, 8, true, false, MoeRoutingMode::Softmax, 1.0, &[1, 2, 3, 4, 5, 16])]
+#[case::qwen4_35b_a3b_m(2048, 512, 1, 256, 8, true, false, MoeRoutingMode::Softmax, 1.0, &[1, 2, 3, 4, 5, 8, 16])]
 #[case::inkling_2_mini_mirai_m(2304, 1152, 0, 128, 8, false, false, MoeRoutingMode::SigmoidBiasGating, 8.0, &[1, 2, 5, 16])]
 #[case::qwen3_8_flash_next(2560, 640, 1, 512, 10, true, false, MoeRoutingMode::Softmax, 1.0, &[1, 3, 8])]
 #[case::lfm2_moe(2048, 512, 0, 32, 4, false, false, MoeRoutingMode::SigmoidBiasGating, 1.0, &[1, 5])]

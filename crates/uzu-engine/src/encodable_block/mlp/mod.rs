@@ -34,6 +34,7 @@ pub trait Mlp<B: Backend>: Send + Sync {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
+        trie: Option<&B::GlobalGpuBuffer>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>>;
 }

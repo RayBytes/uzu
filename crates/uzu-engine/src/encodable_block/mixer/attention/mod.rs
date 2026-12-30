@@ -352,18 +352,18 @@ impl<B: Backend> Attention<B> {
                 None
             };
             let mut scratch_kv;
-            let (mut kv, cache) = match state {
+            let (mut kv, cache, retain) = match state {
                 Some(MaybeMut::Mut(state)) => {
                     let cache = state.cache();
-                    (MaybeMut::Mut(&mut state.kv), cache)
+                    (MaybeMut::Mut(&mut state.kv), cache, state.indexer.as_mut().filter(|x| x.keep_draft_blocks))
                 },
-                Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache()),
+                Some(MaybeMut::Const(state)) => (MaybeMut::Const(&state.kv), state.cache(), None),
                 None => {
                     assert!(self.num_kv_heads.is_some(), "stateless query-only attention");
                     assert!(batch_dim.is_flat(), "stateless attention doesn't support trie");
                     scratch_kv = KVCache::allocate_scratch(self.kernel.kv_layout(), batch_dim.size(), command_buffer)
                         .map_err(AttentionEncodeError::Backend)?;
-                    (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity))
+                    (MaybeMut::Mut(&mut scratch_kv), KVCacheState::new(0, self.ring_capacity), None)
                 },
             };
 
@@ -387,7 +387,8 @@ impl<B: Backend> Attention<B> {
                 v_codes: kv.v_codes.as_ref(),
                 v_scales: kv.v_scales.as_ref(),
             };
-            self.kernel
+            let output = self
+                .kernel
                 .encode(
                     input,
                     AttentionArguments {
@@ -403,7 +404,13 @@ impl<B: Backend> Attention<B> {
                     },
                     command_buffer,
                 )
-                .map_err(AttentionEncodeError::Kernel)?
+                .map_err(AttentionEncodeError::Kernel)?;
+            if let Some(memo) = retain {
+                // Transfer ownership of the selection; accept resolves which
+                // row to read. No extra indexer projection or GPU readback.
+                memo.draft_blocks = key_blocks.map(|blocks| (blocks, 0));
+            }
+            output
         };
 
         Ok(self.out_projection.encode(attention_output, batch_dim.size(), command_buffer)?)

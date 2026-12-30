@@ -30,8 +30,10 @@ impl Kernels for WebGPUKernels {
     type DeltaNetChunkedPrefill = Unsupported<WebGPU>;
     type DeltaNetTreeVerify = Unsupported<WebGPU>;
     type MatmulKernel = Unsupported<WebGPU>;
+    type GatedResidualReadKernel = Unsupported<WebGPU>;
     type MoeKernel = Unsupported<WebGPU>;
     type RadixTopKSmall = Unsupported<WebGPU>;
+    type DSpine2 = ();
 }
 
 impl AttentionKernel for Unsupported<WebGPU> {

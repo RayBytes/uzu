@@ -16,7 +16,8 @@ use crate::{
             error::MetalError,
             gpu_types::moe::{MoeMatmul, MoeScratch},
             kernel::{
-                MoeMegaMetalKernel, MoePrepareExpertsMetalKernel, MoePrepareRouterMetalKernel,
+                MoeMegaMetalKernel, MoePrepareExpertsMetalKernel, MoePrepareGgufMetalKernel,
+                MoePrepareRouterMetalKernel,
                 moe::{GlobalGpuBuffer, MoeIntermediates, MoeShape, ScratchBuffer},
             },
         },
@@ -26,7 +27,7 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct MoeMega {
-    kernels: Mutex<HashMap<u32, MoeMegaMetalKernel>>,
+    kernels: Mutex<HashMap<(u32, bool), MoeMegaMetalKernel>>,
 }
 
 fn arrival_words(
@@ -57,6 +58,9 @@ impl MoeShape {
         context: &MetalContext,
         batch_dim: u32,
     ) -> MoeMatmul {
+        if self.expert_format.is_gguf() {
+            return MoeMatmul::Mxu16x16x16;
+        }
         let matrix = if context.supports_mxu_narrow_tile_sizes {
             MoeMatmul::Mxu8x16x16
         } else if context.supports_mxu {
@@ -105,6 +109,7 @@ impl MoeMega {
         shape: &MoeShape,
         router: &mut GlobalGpuBuffer,
         routed_up: &mut GlobalGpuBuffer,
+        routed_up_scales: &mut GlobalGpuBuffer,
         routed_down: &mut GlobalGpuBuffer,
         shared_up: Option<&mut GlobalGpuBuffer>,
         shared_down: Option<&mut GlobalGpuBuffer>,
@@ -119,6 +124,32 @@ impl MoeMega {
             shape.num_routed_total_experts,
             &mut cb,
         );
+        if shape.expert_format.is_gguf() {
+            // Only the large routed planes need a different layout. Shared
+            // Q8_0 is one expert and already contiguous in the GGUF.
+            let mut pack = |src: &GlobalGpuBuffer, cols, rows, six| -> Result<_, MetalError> {
+                let mut dst = context.create_buffer_gpu(src.size())?;
+                MoePrepareGgufMetalKernel::new(context, six)?.encode(
+                    src,
+                    &mut dst,
+                    cols,
+                    rows,
+                    shape.num_routed_total_experts,
+                    &mut cb,
+                );
+                Ok(dst)
+            };
+            let up = pack(routed_up, shape.model_dim, shape.hidden_dim, false)?;
+            let gate = pack(routed_up_scales, shape.model_dim, shape.hidden_dim, false)?;
+            let down =
+                pack(routed_down, shape.hidden_dim, shape.model_dim, shape.expert_format == MoeExpertFormat::GgufQ6K)?;
+            cb.end_encoding().submit().wait_until_completed().await?;
+            *router = packed_router;
+            *routed_up = up;
+            *routed_up_scales = gate;
+            *routed_down = down;
+            return Ok(());
+        }
         let (packed_routed, packed_shared) = if context.supports_mxu && shape.expert_format != MoeExpertFormat::MiraiS {
             let prepare = MoePrepareExpertsMetalKernel::new(context, shape.expert_format == MoeExpertFormat::MiraiM)?;
             let mut packed_routed_up = context.create_buffer_gpu(routed_up.size())?;
@@ -191,6 +222,7 @@ impl MoeMega {
         weights: MoeWeights<'_, Metal>,
         output: &mut ScratchBuffer,
         batch_dim: u32,
+        trie: Option<&GlobalGpuBuffer>,
         mut intermediates: MoeIntermediates<impl BufferMut<Backend = Metal>>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
@@ -247,10 +279,18 @@ impl MoeMega {
         let mut hidden_sums = trellis_scratch(&[batch_dim, num_active_experts, 4], DataType::F32)?;
 
         let activation = shape.activation;
+        let qwen_low = (5..=8).contains(&batch_dim)
+            && matmul == MoeMatmul::Mxu16x16x16
+            && shape.model_dim == 2048
+            && shape.hidden_dim == 512
+            && shape.expert_format == MoeExpertFormat::MiraiM;
         let (gate_min, gate_max) = activation.gate_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let (up_min, up_max) = activation.up_clipping.unwrap_or((f32::NEG_INFINITY, f32::INFINITY));
         let mut kernels = self.kernels.lock();
-        let kernel = match kernels.entry(batch_dim) {
+        let half_panel = qwen_low && crate::backends::metal::kernel::spine_verifier();
+        // The large trellis path rotates all hidden rows, including unused ones.
+        let trie = trie.filter(|_| group_routes && (batch_dim <= 8 || !trellis));
+        let kernel = match kernels.entry((batch_dim, trie.is_some())) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(MoeMegaMetalKernel::new(
                 command_buffer.context(),
@@ -279,6 +319,15 @@ impl MoeMega {
                 activation.up_soft_cap.unwrap_or_default(),
                 group_routes,
                 router_parts,
+                trie.is_some(),
+                batch_dim == 8 && qwen_low && std::env::var("UZU_MOE_SINGLETON_DOT").as_deref() == Ok("1"),
+                (shape.expert_format.is_gguf() && batch_dim <= 8)
+                    || half_panel
+                    || (qwen_low && std::env::var("UZU_MOE_LOW_TILE").as_deref() == Ok("1")),
+                qwen_low
+                    && std::env::var("UZU_MOE_PAIRS").as_deref() == Ok("1")
+                    && std::env::var("UZU_MOE_SINGLETON_DOT").as_deref() != Ok("1"),
+                half_panel,
             )?),
         };
         let scratch = MoeScratch {
@@ -294,7 +343,7 @@ impl MoeMega {
             hidden_sums: hidden_sums.as_mut(),
         };
 
-        kernel.encode(input, weights, scratch, &mut counters, output, command_buffer);
+        kernel.encode(input, weights, scratch, &mut counters, output, trie, command_buffer);
 
         Ok(())
     }

@@ -208,9 +208,12 @@ impl<B: Backend> Indexer<B> {
 }
 
 pub struct IndexerCache<B: Backend> {
+    pub(super) compression_ratio: u32,
     unpooled_keys: B::GlobalGpuBuffer,
-    block_codes: B::GlobalGpuBuffer,
-    block_scales: B::GlobalGpuBuffer,
+    pub(crate) block_codes: B::GlobalGpuBuffer,
+    pub(crate) block_scales: B::GlobalGpuBuffer,
+    pub(crate) keep_draft_blocks: bool,
+    pub(crate) draft_blocks: Option<(KeyBlocks<B::ScratchBuffer>, u32)>,
     unpooled_rope_coordinates: Option<B::GlobalGpuBuffer>,
     accept: <B::Kernels as Kernels>::IndexerCacheUpdateKernel,
 }
@@ -227,6 +230,9 @@ impl<B: Backend> IndexerCache<B> {
         let unpooled_rows = (ATTENTION_SUFFIX_CAPACITY + config.compression_ratio - 1) as usize;
         let block_rows = (max_elements / config.compression_ratio + ATTENTION_SUFFIX_CAPACITY) as usize;
         Ok(Self {
+            keep_draft_blocks: false,
+            draft_blocks: None,
+            compression_ratio: config.compression_ratio,
             unpooled_keys: context.create_buffer_gpu(unpooled_rows * head_dim * DataType::BF16.size_in_bytes())?,
             block_codes: context.create_buffer_gpu(block_rows * head_dim)?,
             block_scales: context.create_buffer_gpu(block_rows * DataType::BF16.size_in_bytes())?,
@@ -249,6 +255,9 @@ impl<B: Backend> IndexerCache<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) {
         if !accepted.is_empty() {
+            if let Some((_, last)) = &mut self.draft_blocks {
+                *last = *accepted.last().unwrap();
+            }
             self.accept.encode(
                 &mut self.block_codes,
                 &mut self.block_scales,

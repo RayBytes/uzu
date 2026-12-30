@@ -128,13 +128,15 @@ struct IntegerSchedule {
     using Ops = typename Core::FragmentOps;
     using ScaleElement = typename RightOperand::ScaleElement;
     using ScaleVector = vec<ScaleElement, Ops::THREAD_ELEMENT_COLS>;
+    using BiasOffsetElement = metal::conditional_t<HAS_BIAS && RIGHT_CODE_OFFSET != 0, float, ScaleElement>;
+    using BiasOffsetVector = vec<BiasOffsetElement, Ops::THREAD_ELEMENT_COLS>;
     static_assert(
         Ops::THREAD_ELEMENT_COLS == uzu::matmul::QUANT_PARAMS_GROUP_OUTPUT_ALIGNMENT,
         "group-major metadata must use the metadata load width"
     );
 
     ScaleVector scales[Core::TILES_N];
-    ScaleVector bias_offsets[Core::TILES_N];
+    BiasOffsetVector bias_offsets[Core::TILES_N];
 
     METAL_FUNC void load(
         const typename Core::RightStorage right,
@@ -148,21 +150,29 @@ struct IntegerSchedule {
           right_scale_column_start =
               clamp_group_output_column(right_scale_column_start, metadata_context.padded_output_count);
         }
-        scales[tile_n] = *reinterpret_cast<const device ScaleVector*>(
+        const auto scale_ptr = reinterpret_cast<const device ScaleVector*>(
             right.scales + right_group_index * metadata_context.right_scale_group_stride + right_scale_column_start
         );
+        scales[tile_n] = right.stream_weights ? load_cache_control<CachePolicy::BypassL1L2>(scale_ptr) : *scale_ptr;
         if constexpr (HAS_BIAS) {
-          bias_offsets[tile_n] = *reinterpret_cast<const device ScaleVector*>(
+          const auto ptr = reinterpret_cast<const device ScaleVector*>(
               right.bias() + right_group_index * metadata_context.right_scale_group_stride + right_scale_column_start
           );
-          bias_offsets[tile_n] += scales[tile_n] * ScaleElement(RIGHT_CODE_OFFSET);
+          const auto biases = right.stream_weights ? load_cache_control<CachePolicy::BypassL1L2>(ptr) : *ptr;
+          if constexpr (RIGHT_CODE_OFFSET != 0) {
+            // The W8 code offset can round away the stored bias in BF16.
+            bias_offsets[tile_n] =
+                fma(BiasOffsetVector(scales[tile_n]), BiasOffsetVector(RIGHT_CODE_OFFSET), BiasOffsetVector(biases));
+          } else {
+            bias_offsets[tile_n] = biases;
+          }
         }
         if constexpr (!ALIGNED_N) {
           const bool4 live =
               (short4(right_column_offset) + short4(0, 1, 2, 3)) < short4(metadata_context.right_column_limit);
           scales[tile_n] = select(ScaleVector(0), scales[tile_n], live);
           if constexpr (HAS_BIAS) {
-            bias_offsets[tile_n] = select(ScaleVector(0), bias_offsets[tile_n], live);
+            bias_offsets[tile_n] = select(BiasOffsetVector(0), bias_offsets[tile_n], live);
           }
         }
       });

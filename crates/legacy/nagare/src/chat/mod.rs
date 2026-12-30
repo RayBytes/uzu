@@ -577,6 +577,48 @@ impl ChatSession {
     }
 }
 
+impl ChatSession {
+    /// Forget conversation messages. A text backend may retain a bounded
+    /// checkpoint until the next fully rendered prompt has been checked.
+    pub async fn replace_history(&self) -> Result<(), ChatSessionError> {
+        self.reset_inner(true).await
+    }
+
+    async fn reset_inner(
+        &self,
+        replace: bool,
+    ) -> Result<(), ChatSessionError> {
+        {
+            let mut state = self.state.lock().await;
+            match *state {
+                ChatSessionState::Idle | ChatSessionState::ToolCalling => {
+                    *state = ChatSessionState::Resetting;
+                },
+                ChatSessionState::Generation | ChatSessionState::Resetting => {
+                    return Err(ChatSessionError::UnableToPerformOperationInCurrentState {});
+                },
+            }
+        }
+
+        let result = {
+            let mut guard = self.instance.lock().await;
+            match &mut *guard {
+                Instance::Token(session) if replace => {
+                    session.mark_replacement();
+                    Ok(())
+                },
+                Instance::Token(session) => session.reset().await,
+                Instance::Message(session) => session.reset().await,
+            }
+        };
+
+        self.messages.lock().await.clear();
+        *self.state.lock().await = ChatSessionState::Idle;
+
+        result
+    }
+}
+
 #[bindings::export(Implementation)]
 impl ChatSession {
     #[bindings::export(Method(Getter))]
@@ -601,30 +643,7 @@ impl ChatSession {
 
     #[bindings::export(Method)]
     pub async fn reset(&self) -> Result<(), ChatSessionError> {
-        {
-            let mut state = self.state.lock().await;
-            match *state {
-                ChatSessionState::Idle | ChatSessionState::ToolCalling => {
-                    *state = ChatSessionState::Resetting;
-                },
-                ChatSessionState::Generation | ChatSessionState::Resetting => {
-                    return Err(ChatSessionError::UnableToPerformOperationInCurrentState {});
-                },
-            }
-        }
-
-        let result = {
-            let mut guard = self.instance.lock().await;
-            match &mut *guard {
-                Instance::Token(session) => session.reset().await,
-                Instance::Message(session) => session.reset().await,
-            }
-        };
-
-        self.messages.lock().await.clear();
-        *self.state.lock().await = ChatSessionState::Idle;
-
-        result
+        self.reset_inner(false).await
     }
 
     #[bindings::export(Method)]

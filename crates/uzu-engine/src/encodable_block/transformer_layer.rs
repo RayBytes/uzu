@@ -99,6 +99,15 @@ pub struct StreamOpStates<B: Backend> {
 }
 
 impl<B: Backend> StreamOpStates<B> {
+    pub(crate) fn copy_prefix(
+        &mut self,
+        copy: &mut crate::encodable_block::prefix::PrefixCopy<'_, B>,
+    ) -> bool {
+        self.prologue.iter_mut().chain(self.epilogue.iter_mut()).flatten().all(|state| match state {
+            StreamOpState::NGramInjection(ngram) => ngram.copy_prefix(copy),
+        })
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
@@ -560,7 +569,7 @@ impl<B: Backend> TransformerLayer<B> {
                 unreachable!()
             };
 
-            Ok(self.mlp.encode(hidden, row_count, command_buffer)?)
+            Ok(self.mlp.encode(hidden, row_count, batch_dim.nodes(), command_buffer)?)
         })?;
 
         for (index, op) in self.epilogue.iter().enumerate() {

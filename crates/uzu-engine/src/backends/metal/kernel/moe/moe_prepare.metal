@@ -62,3 +62,65 @@ KERNEL(MoePrepareExperts)(
     packed[dst + 1] = pack_nibbles(source[source_tile + index + 8 * stride]);
   }
 }
+
+// Same bytes as GGML, but one 16-row x 256-K tile per SIMD group. Map four
+// packets to one uint4 of low nibbles and a uint (Q5) or uint2 (Q6) of highs.
+// No requantization and no per-expert copies during inference.
+KERNEL(MoePrepareGguf)(
+    const device uchar* src,
+    device uint* dst,
+    const bool six SPECIALIZE,
+    const constant uint& cols,
+    const constant uint& rows,
+    const constant uint& experts,
+    uint lane THREADS(32),
+    uint group GROUPS(cols / 256),
+    uint tile GROUPS(rows / 16),
+    uint expert GROUPS(experts)
+) {
+  uint row = (lane & 16) / 4 + (lane / 2) % 4;
+  uint col = ((lane & 8) / 4 + lane % 2) * 8;
+  uint stride = six ? 210u : 176u;
+  uint groups = cols / 256;
+  uint row0 = expert * rows + tile * 16;
+  auto source = src + (row0 * groups + group) * stride;
+  auto packed = dst + (row0 / 16 * groups + group) * (4 * stride);
+  if (lane < 16) {
+    auto header = source + lane * groups * stride;
+    for (uint i = 0; i < 4; ++i)
+      packed[lane * 4 + i] = as_type<uint>(*reinterpret_cast<const device packed_uchar4*>(header + (six ? 192u : 0u) + i * 4));
+    if (six)
+      reinterpret_cast<device ushort*>(packed + 64)[lane] = *reinterpret_cast<const device ushort*>(header + 208);
+  }
+  auto low = reinterpret_cast<device uint4*>(packed + (six ? 72u : 64u));
+  auto high = packed + (six ? 72u : 64u) + 512;
+  auto word = [](const device uchar* p) { return as_type<uint>(*reinterpret_cast<const device packed_uchar4*>(p)); };
+  auto pair = [&](const device uchar* p, uint bit) {
+    return ((word(p) >> bit) & 0x0f0f0f0fu) | (((word(p + 4) >> bit) & 0x0f0f0f0fu) << 4);
+  };
+  UZU_UNROLL(full)
+  for (uint j = 0; j < 4; ++j) {
+    uint4 l;
+    uint2 h;
+    UZU_UNROLL(full)
+    for (uint r = 0; r < 2; ++r) {
+      auto p = source + (row + r * 8) * groups * stride + col;
+      if (six) {
+        auto q = p + (j / 2) * 64;
+        l[r * 2] = pair(q, j % 2 * 4);
+        l[r * 2 + 1] = pair(q + 32, j % 2 * 4);
+        h[r] = pair(p + 128 + j / 2 * 32, j % 2 * 4);
+      } else {
+        auto q = p + 48 + j * 32;
+        l[r * 2] = pair(q, 0);
+        l[r * 2 + 1] = pair(q, 4);
+        h[r] = pair(p + 16, j * 2) & 0x33333333u;
+      }
+    }
+    low[j * 32 + lane] = l;
+    if (six)
+      reinterpret_cast<device uint2*>(high)[j * 32 + lane] = h;
+    else
+      high[j * 32 + lane] = h.x | (h.y << 2);
+  }
+}

@@ -127,6 +127,36 @@ pub struct AttentionState<B: Backend> {
 }
 
 impl<B: Backend> AttentionState<B> {
+    pub(crate) fn copy_prefix(
+        &mut self,
+        copy: &mut crate::encodable_block::prefix::PrefixCopy<'_, B>,
+    ) -> bool {
+        let n = copy.len();
+        if !copy.restoring() && (self.cache.context_length != n || self.cache.rope_position != n) {
+            return false;
+        }
+        // Completed sparse index blocks are append-only. A partial block
+        // lives in a reusable staging buffer; don't checkpoint in its middle.
+        if let Some(index) = &self.indexer
+            && (!n.is_multiple_of(index.compression_ratio) || self.cache.ring_capacity.is_some())
+        {
+            return false;
+        }
+        if let Some(cap) = self.cache.ring_capacity {
+            let rows = n.min(cap);
+            let codes = self.kv.layout.code_bytes(rows);
+            let scales = self.kv.layout.scale_bytes(rows);
+            copy.rows(self.kv.k_codes.as_mut(), codes);
+            copy.rows(self.kv.v_codes.as_mut(), codes);
+            copy.rows(self.kv.k_scales.as_mut(), scales);
+            copy.rows(self.kv.v_scales.as_mut(), scales);
+        }
+        if copy.restoring() {
+            self.cache = KVCacheState::new(n, self.cache.ring_capacity);
+        }
+        true
+    }
+
     pub fn cache(&self) -> KVCacheState {
         self.cache
     }
@@ -250,6 +280,12 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
         );
 
         if !copies.is_empty() {
+            // New rows are written after the ring, no overlap in copy.
+            let copies_per_group = if self.cache.ring_capacity.is_some_and(|capacity| copies[0].source >= capacity) {
+                4 // tuned on M5 Max
+            } else {
+                copies.len() as u32
+            };
             self.kv_cache_update.encode(
                 self.kv.k_codes.as_mut(),
                 Some(self.kv.v_codes.as_mut()),
@@ -257,6 +293,7 @@ impl<B: Backend> MixerState<B> for AttentionState<B> {
                 Some(self.kv.v_scales.as_mut()),
                 &copies,
                 copies.len() as u32,
+                copies_per_group,
                 command_buffer,
             );
         }

@@ -43,6 +43,8 @@ use crate::{
 
 #[derive(Debug, Error)]
 pub enum DFlashTreeError<B: Backend> {
+    #[error("DSpine2 error: {0}")]
+    DSpine2(String),
     #[error("backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("DFlash draft error: {0}")]
@@ -57,6 +59,8 @@ pub enum DFlashTreeError<B: Backend> {
 
 #[derive(Debug, Error)]
 pub enum DFlashSpeculatorLoadError<B: Backend> {
+    #[error("DSpine2 error: {0}")]
+    DSpine2(String),
     #[error("backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("I/O error: {0}")]
@@ -87,13 +91,41 @@ pub enum DFlashTfmTreeConstructionMethod {
         expand_width: u32,
         #[serde(default = "default_prune_sigma")]
         prune_sigma: Option<f32>,
+        #[serde(default)]
+        prompt_lookup: bool,
     },
     /// A best-first tree over the DFlash2 selector's lattice of each lookahead row's top `candidates` tokens, at
     /// most `max_children` children a node.
     Selector {
         candidates: u32,
         max_children: u32,
+        /// Scale the shared Gumbel perturbation by gain / (1 + depth * decay) in proposals only.
+        #[serde(default = "unit_gain")]
+        noise_gain: f32,
+        #[serde(default)]
+        noise_decay: f32,
+        /// Cap unusually high Gumbel draws before applying temperature. Proposal only.
+        #[serde(default)]
+        noise_cap: Option<f32>,
+        /// Weight of the selector's predecessor correction for a stochastic target.
+        #[serde(default = "unit_gain")]
+        sampled_transition_gain: f32,
+        /// Stop adding branches whose calibrated path probability falls below this floor.
+        #[serde(default)]
+        sampled_min_path: f32,
+        /// Relative stopping floor for an already proposed token, which tends to reuse experts.
+        #[serde(default = "unit_gain")]
+        sampled_repeat_cost: f32,
+        /// Use the full unpruned proposal on predictable spans above this many tokens per pass.
+        #[serde(default)]
+        sampled_yield_guard: Option<f32>,
+        #[serde(default)]
+        prompt_lookup: bool,
     },
+}
+
+fn unit_gain() -> f32 {
+    1.0
 }
 
 fn default_prune_sigma() -> Option<f32> {
@@ -106,7 +138,7 @@ pub struct DFlashTfmTreeShape {
     pub max_tree_depth: u32,
     pub dflash_depth_override: Option<u32>,
     pub construction_method: DFlashTfmTreeConstructionMethod,
-    /// A selector tree's draft proposes from the target readout's first `draft_rows` stored rows, and reads only
+    /// Selector and Weaver drafts can propose from the target readout's first `draft_rows` stored rows, reading only
     /// those; a readout that stores its common tokens first (row positions) keeps them there. All rows by default.
     #[serde(default)]
     pub draft_rows: Option<u32>,
@@ -149,9 +181,15 @@ pub struct TreeDraft<B: Backend> {
     dflash_depth: u32,
     root_position: u32,
     candidates: Option<WeaverCandidates<B>>,
+    source: Option<ProposalSource<B>>,
 }
 
 impl<B: Backend> TreeDraft<B> {
+    #[cfg(all(test, backend = "metal"))]
+    pub(crate) fn test_hidden(&self) -> &B::ScratchBuffer {
+        &self.dflash_output.draft_hidden
+    }
+
     pub async fn guess(
         &self,
         context: &B::Context,
@@ -197,7 +235,42 @@ pub struct ResolvedDFlashTfmSpeculator {
     shape: DFlashTfmTreeShape,
 }
 
+pub(crate) const ROUTE_WINDOW: usize = 4096;
+
+pub(crate) fn guarded_context(tokens: usize) -> bool {
+    static GUARD: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("UZU_DRAFT_GUARD").as_deref() == Ok("1"));
+    tokens >= ROUTE_WINDOW && *GUARD
+}
+
 impl ResolvedDFlashTfmSpeculator {
+    pub(crate) fn enable_terminal(
+        &mut self,
+        vocab: u32,
+    ) -> bool {
+        if self.config.draft_config.vocab_size != vocab
+            || !matches!(self.config.adapter_config, Some(AnyDraftAdapterConfig::WeaverConfig(_)))
+        {
+            return false;
+        }
+        if let DFlashTfmTreeConstructionMethod::Weaver {
+            prompt_lookup,
+            ..
+        } = &mut self.shape.construction_method
+        {
+            *prompt_lookup = true;
+            if let Ok(rows) = std::env::var("UZU_TERMINAL_ROWS")
+                && let Ok(rows) = rows.parse::<u32>()
+                && (12416..=vocab).contains(&rows)
+                && rows.is_multiple_of(128)
+            {
+                self.shape.draft_rows = Some(rows);
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn hidden_feature_capture(&self) -> HiddenFeatureCapture<'_> {
         let draft_config = &self.config.draft_config;
         HiddenFeatureCapture {
@@ -207,11 +280,67 @@ impl ResolvedDFlashTfmSpeculator {
     }
 
     pub fn tree_budget(&self) -> u32 {
-        self.shape.tree_budget
+        self.shape.tree_budget.max(self.shape.lookup_budget())
+    }
+
+    pub(crate) fn max_budget<B: Backend>(&self) -> u32 {
+        self.tree_budget().max(self.shape.lookup_capacity::<B>())
+    }
+}
+
+impl DFlashTfmTreeShape {
+    /// Adjust only this pass's copy. Long answers can alternate between prose and code.
+    pub fn adapt_to_yield(
+        &mut self,
+        recent: f32,
+    ) {
+        if let DFlashTfmTreeConstructionMethod::Selector {
+            sampled_yield_guard: Some(threshold),
+            noise_cap,
+            sampled_transition_gain,
+            sampled_min_path,
+            ..
+        } = &mut self.construction_method
+            && recent >= *threshold
+        {
+            *noise_cap = None;
+            *sampled_transition_gain = 1.0;
+            *sampled_min_path = 0.0;
+        }
+    }
+
+    pub(crate) fn lookup_capacity<B: Backend>(&self) -> u32 {
+        if self.lookup_budget() == 0 {
+            0
+        } else {
+            crate::backends::common::kernel::delta_net_tree_verify::tree_capacity::<B>()
+        }
+    }
+
+    pub fn lookup_budget(&self) -> u32 {
+        match self.construction_method {
+            DFlashTfmTreeConstructionMethod::Weaver {
+                prompt_lookup: true,
+                ..
+            }
+            | DFlashTfmTreeConstructionMethod::Selector {
+                prompt_lookup: true,
+                ..
+            } => 16,
+            _ => 0,
+        }
     }
 }
 
 impl<B: Backend> DFlashTfmSpeculator<B> {
+    pub(crate) fn supports_long_weaver(&self) -> bool {
+        self.dflash.block_size() >= 16
+            && self.shape.tree_budget == 8
+            && self.shape.lookup_budget() >= 16
+            && self.weaver.as_ref().is_some_and(|w| w.max_depth() >= 15)
+            && self.confidence_head.is_some()
+    }
+
     /// Resolves the speculator before loading its weights. `UZU_TFM_SHAPE` can supply the shape as JSON
     /// or disable speculation with `null`. When unset, the device entry in `shapes.json` takes priority over `default`.
     pub async fn resolve(
@@ -272,6 +401,8 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 Weaver::new(
                     draft_vocab_size,
                     weaver_config,
+                    shape.draft_rows,
+                    target_embedding.readout_physical_tokens(),
                     target_embedding.readout_input_hadamard_factors(),
                     &speculator_tree.subtree("adapter"),
                     &*context,
@@ -291,6 +422,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                         selector_config,
                         config.draft_config.model_dim,
                         draft_vocab_size,
+                        shape.draft_rows,
                         target_embedding.readout_physical_tokens(),
                         &speculator_tree.subtree("adapter"),
                         &*context,
@@ -324,10 +456,24 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             <B::Kernels as Kernels>::LinearizeChainKernel::new(&*context, true)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
+        let tree_and_frontier_slots = match &shape.construction_method {
+            DFlashTfmTreeConstructionMethod::Weaver {
+                rounds,
+                expand_per_round,
+                expand_width,
+                ..
+            } => {
+                // The guarded 7x4 and elastic 15x3 routes can grow the configured tree.
+                let nodes = rounds.saturating_sub(1).saturating_mul(*expand_per_round).max(14 * 3);
+                nodes.saturating_add(1).saturating_mul(expand_width.saturating_add(1))
+            },
+            DFlashTfmTreeConstructionMethod::Argmax | DFlashTfmTreeConstructionMethod::Selector { .. } => 0,
+        };
+        let slots_per_thread = tree_and_frontier_slots.div_ceil(256).clamp(1, 16);
         let linearize_tree = [
-            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, false)
+            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, false, slots_per_thread)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
-            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, true)
+            <B::Kernels as Kernels>::LinearizeTreeKernel::new(&*context, true, slots_per_thread)
                 .map_err(DFlashSpeculatorLoadError::Backend)?,
         ];
 
@@ -441,9 +587,21 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 }
             },
             DFlashTfmTreeConstructionMethod::Selector {
+                candidates,
+                sampled_yield_guard,
                 ..
             } => {
-                if shape.draft_rows.is_some_and(|rows| rows == 0 || rows > self.dflash.vocab_size()) {
+                if sampled_yield_guard.is_some_and(|g| !(1.0..=shape.tree_budget as f32).contains(&g)) {
+                    return Err(DFlashTreeError::InvalidTreeShape(
+                        "sampled_yield_guard must lie within the tree budget".into(),
+                    ));
+                }
+                if shape.draft_rows.unwrap_or(self.dflash.vocab_size()) < *candidates {
+                    return Err(DFlashTreeError::InvalidTreeShape(
+                        "fewer readout rows than selector candidates".into(),
+                    ));
+                }
+                if shape.draft_rows.is_some_and(|rows| rows > self.dflash.vocab_size()) {
                     return Err(DFlashTreeError::InvalidTreeShape(format!(
                         "draft rows {:?} are outside 1..={}",
                         shape.draft_rows,
@@ -469,6 +627,13 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         let DFlashTfmTreeConstructionMethod::Selector {
             candidates,
             max_children,
+            noise_gain,
+            noise_decay,
+            noise_cap,
+            sampled_transition_gain,
+            sampled_min_path,
+            sampled_repeat_cost,
+            ..
         } = shape.construction_method
         else {
             unreachable!("only selector shapes have a selector tree shape");
@@ -479,6 +644,12 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             max_depth: shape.max_tree_depth,
             candidates,
             max_children,
+            noise_gain,
+            noise_decay,
+            noise_cap,
+            sampled_transition_gain,
+            sampled_min_path,
+            sampled_repeat_cost,
         }
     }
 
@@ -493,14 +664,16 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     ) -> Result<TreeDraft<B>, DFlashTreeError<B>> {
         let dflash_depth = self.dflash_depth(shape)?;
         let root_position = state.context_length();
-        // A selector names its logit columns by the readout's stored rows, so it reads them in that order (all of
-        // them unless the shape says how many); the other trees take logits in token order.
+        // Weaver normally reads token order. With a prefix, remap only its top-k IDs instead.
         let readout_rows = match shape.construction_method {
             DFlashTfmTreeConstructionMethod::Selector {
                 ..
             } => Some(shape.draft_rows.unwrap_or(self.dflash.vocab_size())),
+            DFlashTfmTreeConstructionMethod::Weaver {
+                ..
+            } => shape.draft_rows,
             _ if shape.draft_rows.is_some() => {
-                return Err(DFlashTreeError::InvalidTreeShape("draft rows need a selector tree".to_string()));
+                return Err(DFlashTreeError::InvalidTreeShape("draft rows need a selector or Weaver tree".to_string()));
             },
             _ => None,
         };
@@ -524,6 +697,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             dflash_depth,
             root_position,
             candidates,
+            source: None,
         })
     }
 
@@ -543,6 +717,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
             dflash_depth,
             root_position,
             candidates,
+            ..
         } = draft;
 
         let source = match &shape.construction_method {
@@ -573,6 +748,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 expand_per_round,
                 expand_width,
                 prune_sigma,
+                ..
             } => {
                 let weaver =
                     self.weaver.as_ref().expect("weaver tree construction requires a speculator with weaver weights");
@@ -605,6 +781,15 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     expand_width: *expand_width,
                     noise_scale,
                     prune_noise_scale: prune_sigma.map(|sigma| noise_scale / sigma),
+                    candidate_scoring: !guarded_context(*root_position as usize)
+                        && matches!(
+                            sampling_method,
+                            SamplingMethod::Stochastic {
+                                top_k: Some(20),
+                                top_p: Some(0.95),
+                                ..
+                            }
+                        ),
                 };
                 let tree_slot_count = weaver_shape.slot_count();
                 let frontier_capacity = tree_slot_count * weaver_shape.expand_width;
@@ -636,7 +821,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
     /// Encodes the tree of `shape` over `draft`, which [`Self::encode_draft`] encoded for the same shape.
     pub fn propose_tree(
         &self,
-        draft: &TreeDraft<B>,
+        draft: &mut TreeDraft<B>,
         target_output_norm: impl BufferRef<Backend = B>,
         target_output_token: impl BufferRef<Backend = B, Buffer = B::GlobalGpuBuffer>,
         target_embedding: &Embedding<B>,
@@ -702,6 +887,27 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                 let mut stack = command_buffer
                     .allocate_scratch((total_slots + 3 * (shape.max_tree_depth as usize + 2)) * word_bytes)
                     .map_err(DFlashTreeError::Backend)?;
+                // The confidence head predicts conditional edge probabilities. Stop
+                // paying for entire subtrees once their best path is too unlikely.
+                fn path_floor(name: &str) -> f32 {
+                    std::env::var(name)
+                        .ok()
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .filter(|p| (0.0..=1.0).contains(p))
+                        .unwrap_or(0.0)
+                        .ln()
+                }
+                static FLOOR: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| path_floor("UZU_WEAVER_FLOOR"));
+                static FLOOR8: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| path_floor("UZU_WEAVER_FLOOR8"));
+                let floor = if with_seeds && self.confidence_head.is_some() {
+                    match budget {
+                        8 => *FLOOR8,
+                        16 => *FLOOR,
+                        _ => f32::NEG_INFINITY,
+                    }
+                } else {
+                    f32::NEG_INFINITY
+                };
                 self.linearize_tree[usize::from(with_seeds)].encode(
                     tree.packed_tree(),
                     tree.frontier(),
@@ -711,6 +917,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
                     &mut stack,
                     *tree_slot_count,
                     *frontier_capacity,
+                    floor,
                     budget,
                     prng_seed,
                     root_position,
@@ -760,6 +967,7 @@ impl<B: Backend> DFlashTfmSpeculator<B> {
         }
 
         let is_flat = matches!(source, ProposalSource::Argmax { .. });
+        draft.source = Some(source);
 
         Ok(TreeProposal {
             topology: BatchTopology::trie(nodes, budget, is_flat),

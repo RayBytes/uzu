@@ -1,4 +1,5 @@
 #include "../common/mega.h"
+#include "../generated/trie.h"
 #include "moe_trellis.h"
 
 #define MOE_SIMDGROUPS 4
@@ -20,7 +21,9 @@ constexpr uint matrix_side(MoeMatmul matmul) { return is_mxu(matmul) ? 16u : 8u;
 
 struct MoeShape {
   uint batch, model_dim, hidden_dim, num_shared, num_routed, num_routed_active;
-  bool has_shared_gate, has_bias, group_routes, tiled_weights;
+  bool has_shared_gate, has_bias, group_routes, tiled_weights, singleton_dot, low_only;
+  bool pair_down;
+  bool half_panel;
   MoeExpertFormat expert_format;
   uzu::moe::MoeRoutingMode routing_mode;
   float weight_scale;
@@ -35,6 +38,7 @@ struct RouterSchedule {
 };
 
 struct MoeCtx {
+  const device uzu::trie::TrieNode* trie;
   const device uint4* input_pkts;
   const constant uzu::moe::MoeWeights* w;
   device atomic_float* logits;
@@ -202,6 +206,10 @@ METAL_FUNC void route_token(MoeCtx ctx, uint token, uint lane) {
     }
   }
 
+  // A padded row must still participate in the caller's pairs_ready barrier, but
+  // it has no consumers and need not enqueue any routed expert blocks.
+  if (ctx.sh.group_routes && ctx.trie && ctx.trie[token].trie_start == 0xffffffffu)
+    return;
   MoeRouter router{
       ctx.sh.num_shared,
       ctx.sh.num_routed,
@@ -464,7 +472,9 @@ METAL_FUNC void project_nax_narrow(
 
 // Narrow Apple11+ NAX projection: multiplies R*16 output rows by up to 8 tokens at 2x rate (16 cyc/op) via
 // fgemm8x16x16.
-template <uint R = 1, typename XPtr, typename InputRow, typename Store>
+// Apple10 can also reuse both input packets and work-queue entries: keep just
+// the low rows of a 16x16 product instead of issuing a narrow instruction.
+template <uint R = 1, bool LOW_ROWS = false, typename XPtr, typename InputRow, typename Store>
 METAL_FUNC void project_nax_narrow(
     MoeCtx ctx,
     WorkChunk w,
@@ -499,8 +509,9 @@ METAL_FUNC void project_nax_narrow(
             UZU_UNROLL(full)
             for (uint h = 0; h < 2; ++h)
               zp_raw[r][h] = mat.zp[g * (mat.out_dim / 2) + (base_row + cell.x + h * 8) / 2];
-            sc_raw[r] =
-                *reinterpret_cast<const device bfloat4*>(mat.affine_scales() + g * mat.out_dim + base_row + cell.y * 4);
+            auto ptr = reinterpret_cast<const device bfloat4*>(mat.affine_scales() + g * mat.out_dim + base_row + cell.y * 4);
+            sc_raw[r] = (LOW_ROWS && ctx.sh.half_panel)
+                          ? load_cache_control<CachePolicy::BypassL1L2>(ptr) : *ptr;
           }
         }
       };
@@ -538,13 +549,24 @@ METAL_FUNC void project_nax_narrow(
         b0[k] = mat.unpack<true>(words[r][k * 2], origin[0], base_row + cell.x, pkt);
         b1[k] = mat.unpack<true>(words[r][k * 2 + 1], origin[1], base_row + cell.x + 8, pkt);
       }
-      F32x4 product = {};
-      UZU_UNROLL(full)
-      for (uint k = 0; k < slices; ++k) {
-        product = fgemm8x16x16(a0[k].lo, F16x8(b0[k].lo, b1[k].lo), product);
-        product = fgemm8x16x16(a0[k].hi, F16x8(b0[k].hi, b1[k].hi), product);
+      if constexpr (LOW_ROWS) {
+        Tile<16> product = {};
+        UZU_UNROLL(full)
+        for (uint k = 0; k < slices; ++k) {
+          auto unused = ctx.sh.half_panel ? BF16x8(a0[k].hi, a0[k].lo) : a0[k];
+          product = fgemm16x16x16(BF16x8(a0[k].lo, unused.lo), F16x8(b0[k].lo, b1[k].lo), product);
+          product = fgemm16x16x16(BF16x8(a0[k].hi, unused.hi), F16x8(b0[k].hi, b1[k].hi), product);
+        }
+        sum[r] = fma(scale, product.lo, sum[r]);
+      } else {
+        F32x4 product = {};
+        UZU_UNROLL(full)
+        for (uint k = 0; k < slices; ++k) {
+          product = fgemm8x16x16(a0[k].lo, F16x8(b0[k].lo, b1[k].lo), product);
+          product = fgemm8x16x16(a0[k].hi, F16x8(b0[k].hi, b1[k].hi), product);
+        }
+        sum[r] = fma(scale, product, sum[r]);
       }
-      sum[r] = fma(scale, product, sum[r]);
     }
   };
 
@@ -581,9 +603,19 @@ METAL_FUNC void project_nax_narrow(
     else
       run_hoisted(integral_constant<uint, 2u>{});
   } else {
-    UZU_UNROLL(2)
-    for (uint g = 0; g < full_groups; ++g)
-      accumulate_group(g, 2);
+    if (LOW_ROWS && ctx.sh.half_panel) {
+      UZU_UNROLL(2)
+      for (uint g = 0; g < full_groups; ++g)
+        accumulate_group(g, 2);
+    } else if constexpr (LOW_ROWS) {
+      UZU_UNROLL(1)
+      for (uint g = 0; g < full_groups; ++g)
+        accumulate_group(g, 2);
+    } else {
+      UZU_UNROLL(2)
+      for (uint g = 0; g < full_groups; ++g)
+        accumulate_group(g, 2);
+    }
   }
   if (mat.in_dim % 64)
     accumulate_group(full_groups, 1);
@@ -674,7 +706,9 @@ template <MoeMatmul MATMUL, typename Projection>
 METAL_FUNC void project_expert_block(WorkChunk w, Projection projection) {
   // One row uses the dot product. Multiple rows share a weight tile on the matrix unit.
   if constexpr (MATMUL == MoeMatmul::Mxu16x16x16) {
-    if (projection.ctx.sh.batch <= 4 && w.chunk_m == 1) {
+    // One routed row leaves 15 rows of the M5 matrix operation unused.
+    if ((projection.ctx.sh.batch <= 4 || projection.ctx.sh.singleton_dot) && w.chunk_m == 1 &&
+        !ggml_moe::enabled(projection.ctx.sh.expert_format)) {
       projection.dot({w.token_slot(projection.ctx.grouped_pairs, 0)});
       return;
     }
@@ -791,7 +825,9 @@ struct GateUpBlock {
           first_row(),
           lane,
           [](uint2 pair) { return pair.x; },
-          store
+          store,
+          ctx.sh.low_only,
+          ctx.sh.half_panel
       );
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1090,8 +1126,18 @@ struct DownBlock {
           store
       );
     } else {
-      project_nax<
-          PANELS>(ctx.grouped_pairs, w, ctx.down_expert(expert), ctx.hidden_pkts(), row_start, lane, hidden_row, store);
+      project_nax<PANELS>(
+          ctx.grouped_pairs,
+          w,
+          ctx.down_expert(expert),
+          ctx.hidden_pkts(),
+          row_start,
+          lane,
+          hidden_row,
+          store,
+          ctx.sh.low_only,
+          ctx.sh.half_panel
+      );
     }
   }
 
@@ -1119,7 +1165,12 @@ struct DownBlock {
           store
       );
     } else {
-      project_nax_narrow(ctx, w, ctx.down_expert(expert), ctx.hidden_pkts(), row_start, lane, hidden_row, store);
+      if (row_count == 32)
+        project_nax_narrow<2, MATMUL == MoeMatmul::Mxu16x16x16>(
+            ctx, w, ctx.down_expert(expert), ctx.hidden_pkts(), row_start, lane, hidden_row, store
+        );
+      else
+        project_nax_narrow(ctx, w, ctx.down_expert(expert), ctx.hidden_pkts(), row_start, lane, hidden_row, store);
     }
   }
 
@@ -1288,8 +1339,11 @@ METAL_FUNC void run_down_projection(
 ) {
   const MoeShape sh = ctx.sh;
   grid_wait(&sync.accum_cleared, workers, sg, lane);
-  // DownBlock does not use threadgroup memory, so SIMDgroups steal 16-row tiles independently without TG barriers.
-  uint n_tiles = div_ceil(sh.model_dim, 16u);
+  // Narrow MXU can share input packets and one queue entry across two adjacent weight tiles.
+  // Larger batches may use a different projection for each chunk and need a uniform 16-row stride.
+  const bool narrow_pair = MATMUL == MoeMatmul::Mxu8x16x16 && !TRELLIS && sh.batch <= 8 && sh.model_dim % 32 == 0;
+  const uint width = narrow_pair || sh.pair_down ? 32u : 16u;
+  uint n_tiles = div_ceil(sh.model_dim, width);
   uint chunks = sh.num_shared + ctx.routed_chunks();
   uint end = chunks * n_tiles;
   uint total_sgs = workers * simdgroups;
@@ -1312,7 +1366,14 @@ METAL_FUNC void run_down_projection(
             ready = count;
           }
         }
-        project_expert_block<MATMUL>(w, DownBlock<MATMUL, TRELLIS>{ctx, w.expert, w.block_idx * 16u, 16, lane});
+        DownBlock<MATMUL, TRELLIS> block{ctx, w.expert, w.block_idx * width, width, lane};
+        if constexpr (MATMUL == MoeMatmul::Mxu16x16x16 && !TRELLIS) {
+          if (sh.pair_down) {
+            block.matrix_narrow(w);
+            return;
+          }
+        }
+        project_expert_block<MATMUL>(w, block);
       }
   );
 
@@ -1437,6 +1498,7 @@ KERNEL(MoeMega)(
     const constant uzu::moe::MoeScratch& scratch,
     device atomic_uint* counters,
     device bfloat* output,
+    const device uzu::trie::TrieNode* trie OPTIONAL(has_trie),
     const uint batch_dim SPECIALIZE,
     const uint model_dim SPECIALIZE,
     const uint hidden_dim SPECIALIZE,
@@ -1461,6 +1523,11 @@ KERNEL(MoeMega)(
     const uint workers AUTOSPECIALIZE(4 * context.gpu_core_count),
     const bool group_routes SPECIALIZE,
     const uint router_parts SPECIALIZE,
+    const bool has_trie SPECIALIZE,
+    const bool singleton_dot SPECIALIZE,
+    const bool low_only SPECIALIZE,
+    const bool pair_down SPECIALIZE,
+    const bool half_panel SPECIALIZE,
     const bool tiled_weights AUTOSPECIALIZE(context.supports_mxu),
     threadgroup float* tgm THREADGROUP(MATMUL.tgm_floats(batch_dim, model_dim, hidden_dim, TRELLIS)),
     uint worker GROUPS(workers),
@@ -1474,6 +1541,7 @@ KERNEL(MoeMega)(
   const size_t split_logit_words = router_parts > 1 ? (batch_dim * num_routed_total_experts + 15) / 16 * 16 : 0;
   device atomic_uint* arrivals = counters + count_words + split_logit_words;
   MoeCtx ctx{
+      has_trie ? trie : nullptr,
       reinterpret_cast<const device uint4*>(input),
       &weights,
       router_parts > 1 ? reinterpret_cast<device atomic_float*>(counters + count_words) : scratch.logits,
@@ -1498,6 +1566,10 @@ KERNEL(MoeMega)(
           has_router_bias,
           group_routes,
           tiled_weights,
+          singleton_dot,
+          low_only,
+          pair_down,
+          half_panel,
           expert_format,
           routing_mode,
           weight_scale,

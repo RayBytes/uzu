@@ -786,6 +786,10 @@ async fn prepare_input(
         if !current.is_empty() && messages.len() > current.len() && messages_have_prefix(&messages, &current) {
             return Ok(messages.split_off(current.len()));
         }
+        if !current.is_empty() && std::env::var("UZU_PREFIX_CHECKPOINT").as_deref() == Ok("1") {
+            session.replace_history().await?;
+            return Ok(messages);
+        }
     }
     session.reset().await?;
     Ok(messages)

@@ -5,8 +5,9 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
-        gpu_types::embedding::EmbeddingTableKind, kernel::InputEmbeddingLookupKernel,
+        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
+        gpu_types::embedding::EmbeddingTableKind,
+        kernel::{GatherDraftFeaturesKernel, InputEmbeddingLookupKernel},
     },
     config::{
         dflash::DFlashDraftConfig,
@@ -33,20 +34,49 @@ use crate::{
 };
 
 pub struct DFlashState<B: Backend> {
+    pending: Option<B::GlobalGpuBuffer>,
+    pending_rows: u32,
+    batch_limit: u32,
+    pub(crate) idle: bool,
     layer_states: Box<[Box<dyn MixerState<B>>]>,
     context_length: u32,
     context_capacity: u32,
 }
 
 impl<B: Backend> DFlashState<B> {
+    pub(crate) fn copy_prefix(
+        &mut self,
+        copy: &mut crate::encodable_block::prefix::PrefixCopy<'_, B>,
+    ) -> bool {
+        if copy.restoring() {
+            self.pending_rows = 0;
+            self.idle = false;
+            self.context_length = copy.len();
+        }
+        self.pending_rows == 0
+            && self.context_length == copy.len()
+            && self.layer_states.iter_mut().all(|state| copy.mixer(state.as_mut()))
+    }
+
+    /// Only the inactive cache may defer projections. Switching back to it
+    /// flushes queued rows before draft attention can read them.
+    pub(crate) fn enable_idle_batching(&mut self) {
+        if self.batch_limit == 0 {
+            self.batch_limit = 64.min(ATTENTION_SUFFIX_CAPACITY);
+        }
+    }
+
     pub fn context_length(&self) -> u32 {
-        self.context_length
+        // Logical positions include accepted rows whose KV projection is deferred.
+        self.context_length + self.pending_rows
     }
 }
 
 pub struct DFlash<B: Backend> {
     target_feature_projection: Box<dyn Linear<B>>,
     accepted_feature_lookup: <B::Kernels as Kernels>::InputEmbeddingLookupKernel,
+    direct_gather: Option<<B::Kernels as Kernels>::GatherDraftFeaturesKernel>,
+    trim_prefix: bool,
     projected_feature_norm: Normalization<B>,
     state_kv_projection: Box<dyn Linear<B>>,
     layer_kv_dim: u32,
@@ -202,12 +232,23 @@ impl<B: Backend> DFlash<B> {
             None,
             None,
             0,
+            false,
+            true,
         )
         .map_err(DFlashNewError::Backend)?;
 
+        let direct_gather = (target_layer_count == 5
+            && B::NAME == "metal"
+            && size_for_shape(&[config.model_dim], data_type).is_multiple_of(16)
+            && std::env::var("UZU_PACK_CAPTURE").as_deref() == Ok("1"))
+        .then(|| <B::Kernels as Kernels>::GatherDraftFeaturesKernel::new(context))
+        .transpose()
+        .map_err(DFlashNewError::Backend)?;
         Ok(Self {
             target_feature_projection,
             accepted_feature_lookup,
+            direct_gather,
+            trim_prefix: std::env::var("UZU_DRAFT_TAIL").as_deref() == Ok("1"),
             projected_feature_norm,
             state_kv_projection,
             layer_kv_dim,
@@ -266,6 +307,15 @@ impl<B: Backend> DFlash<B> {
             .map(|layer| layer.mixer.create_empty_state(Some(context_capacity), context))
             .collect::<Result<Box<[_]>, B::Error>>()?;
         Ok(DFlashState {
+            pending: None,
+            pending_rows: 0,
+            idle: false,
+            batch_limit: std::env::var("UZU_IDLE_BATCH")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0)
+                .min(128)
+                .min(ATTENTION_SUFFIX_CAPACITY),
             layer_states,
             context_length: 0,
             context_capacity,
@@ -288,25 +338,87 @@ impl<B: Backend> DFlash<B> {
         let command_buffer = &mut *command_buffer.debug_group("dflash accept");
 
         let num_tokens = accepted_indices.len() as u32;
-        let context_length = state.context_length + num_tokens;
+        let context_length = state.context_length() + num_tokens;
         assert!(context_length <= state.context_capacity, "DFlash state capacity exceeded");
         assert!(context_length <= self.max_context_length, "DFlash context exceeds configured RoPE capacity");
+        let defer = state.idle && prefill_end.is_none() && num_tokens < state.batch_limit;
+        if !defer || state.pending_rows + num_tokens > state.batch_limit {
+            self.flush_pending(state, command_buffer)?;
+        }
 
-        // Prefill rows that end before the draft attention window of the prefill's end are never read.
-        if prefill_end.zip(self.attention_window).is_some_and(|(end, window)| context_length + window <= end) {
+        // A prefill chunk can straddle the left edge of the draft's final
+        // sliding window. Advance position for its dead prefix, but never
+        // project or gather those rows. Verification always keeps all rows.
+        let skip = prefill_end.zip(self.attention_window).map_or(0, |(end, window)| {
+            let dead = end.saturating_sub(window).saturating_sub(state.context_length()).min(num_tokens);
+            if self.trim_prefix || dead == num_tokens {
+                dead
+            } else {
+                0
+            }
+        });
+        if skip != 0 {
             for mixer_state in state.layer_states.iter_mut() {
                 (mixer_state.as_mut() as &mut dyn Any)
                     .downcast_mut::<AttentionState<B>>()
                     .expect("DFlash draft layer states must be attention states")
-                    .skip(num_tokens);
+                    .skip(skip);
             }
-            state.context_length = context_length;
-            return Ok(());
+            state.context_length += skip;
+            if skip == num_tokens {
+                return Ok(());
+            }
         }
+        let accepted_indices = &accepted_indices[skip as usize..];
+        let num_tokens = num_tokens - skip;
 
         let packed_features = self
             .gather_accepted_features(target_features, accepted_indices, command_buffer)
             .map_err(DFlashEncodeError::Backend)?;
+        if defer {
+            let stride = size_for_shape(&[self.model_dim, self.target_layer_count], self.data_type);
+            if state.pending.is_none() {
+                state.pending = Some(
+                    command_buffer
+                        .context()
+                        .create_buffer_gpu(stride * state.batch_limit as usize)
+                        .map_err(DFlashEncodeError::Backend)?,
+                );
+            }
+            let start = stride * state.pending_rows as usize;
+            let end = start + stride * num_tokens as usize;
+            command_buffer.encode_copy(&packed_features, state.pending.as_mut().unwrap().subrange_mut(start..end));
+            state.pending_rows += num_tokens;
+            return Ok(());
+        }
+        self.append_features(packed_features, num_tokens, state, command_buffer)
+    }
+
+    fn flush_pending(
+        &self,
+        state: &mut DFlashState<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), DFlashEncodeError<B>> {
+        let rows = state.pending_rows;
+        if rows == 0 {
+            return Ok(());
+        }
+        let bytes = size_for_shape(&[rows, self.model_dim, self.target_layer_count], self.data_type);
+        let mut packed = command_buffer.allocate_scratch(bytes).map_err(DFlashEncodeError::Backend)?;
+        command_buffer.encode_copy(state.pending.as_ref().unwrap().subrange(..bytes), &mut packed);
+        self.append_features(packed, rows, state, command_buffer)?;
+        state.pending_rows = 0;
+        Ok(())
+    }
+
+    fn append_features(
+        &self,
+        packed_features: B::ScratchBuffer,
+        num_tokens: u32,
+        state: &mut DFlashState<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), DFlashEncodeError<B>> {
+        let context_length = state.context_length + num_tokens;
         let projected_features = self.target_feature_projection.encode(packed_features, num_tokens, command_buffer)?;
         let normalized_features = self
             .projected_feature_norm
@@ -355,6 +467,19 @@ impl<B: Backend> DFlash<B> {
         assert_eq!(layer_bytes % row_bytes, 0, "captured layer has a partial feature row");
         let rows_per_layer = (layer_bytes / row_bytes) as u32;
 
+        if let Some(kernel) = &self.direct_gather {
+            let [a, b, c, d, e] = target_features else {
+                unreachable!()
+            };
+            assert!(target_features.iter().all(|v| v.size() == layer_bytes));
+            assert!(accepted_indices.iter().all(|&i| i < rows_per_layer));
+            let rows = command_buffer.allocate_constant_from_slice(accepted_indices)?;
+            let count = accepted_indices.len() as u32 * layer_count;
+            let mut packed = command_buffer.allocate_scratch_for_shape(&[count, self.model_dim], self.data_type)?;
+            kernel.encode(a, b, c, d, e, &rows, &mut packed, (row_bytes / 16) as u32, count, command_buffer);
+            return Ok(packed);
+        }
+
         // Treat the layer-major captures as a dense table and gather in [accepted token, layer] order.
         let mut stacked_features = command_buffer.allocate_scratch(target_features.len() * layer_bytes)?;
         for (layer_index, features) in target_features.iter().enumerate() {
@@ -374,6 +499,7 @@ impl<B: Backend> DFlash<B> {
         let no_buffer = None::<&B::GlobalGpuBuffer>;
         self.accepted_feature_lookup.encode(
             &row_ids,
+            no_buffer,
             &stacked_features,
             no_buffer,
             no_buffer,
@@ -385,6 +511,7 @@ impl<B: Backend> DFlash<B> {
             &mut packed_features,
             gather_rows,
             layer_count * rows_per_layer,
+            0,
             0,
             self.model_dim,
             1.0,
@@ -403,6 +530,7 @@ impl<B: Backend> DFlash<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<DFlashOutput<B>, DFlashEncodeError<B>> {
         let command_buffer = &mut *command_buffer.debug_group("dflash draft");
+        self.flush_pending(state, command_buffer)?;
 
         assert!(batch_size >= 2 && batch_size <= self.block_size, "batch size exceeds DFlash block size");
         assert!(

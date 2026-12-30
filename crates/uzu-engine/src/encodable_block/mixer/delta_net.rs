@@ -50,12 +50,29 @@ enum DeltaNetSuffixStatus<B: Backend> {
 
 pub struct DeltaNetState<B: Backend> {
     conv_state: B::GlobalGpuBuffer,
-    ssm_state: B::GlobalGpuBuffer,
+    pub(crate) ssm_state: B::GlobalGpuBuffer,
     suffix_status: Option<DeltaNetSuffixStatus<B>>,
     state_advance: <B::Kernels as Kernels>::StateAdvanceKernel,
     conv_dim: u32,
     total_proj_dim: u32,
     is_empty: bool,
+}
+
+impl<B: Backend> DeltaNetState<B> {
+    pub(crate) fn copy_prefix(
+        &mut self,
+        copy: &mut crate::encodable_block::prefix::PrefixCopy<'_, B>,
+    ) -> bool {
+        if copy.restoring() {
+            self.suffix_status = None;
+            self.is_empty = false;
+        } else if self.is_empty || self.suffix_status.is_some() {
+            return false;
+        }
+        copy.buffer(&mut self.conv_state);
+        copy.buffer(&mut self.ssm_state);
+        true
+    }
 }
 
 impl<B: Backend> MixerState<B> for DeltaNetState<B> {

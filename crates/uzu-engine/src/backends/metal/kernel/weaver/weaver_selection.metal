@@ -44,12 +44,14 @@ PUBLIC KERNEL(WeaverSelect)(
     constant uint& candidate_depth_count,
     constant float& noise_scale,
     constant float& prune_noise_scale OPTIONAL(has_prune_noise),
+    const device float* candidate_weights OPTIONAL(has_candidate_net),
     const WeaverSelectionMode mode SPECIALIZE,
     const bool has_prune_noise SPECIALIZE,
+    const bool has_candidate_net SPECIALIZE,
     threadgroup float shared_float[TOP_CHILDREN_SIMDGROUPS * (BLOCK_THREADS / TOP_CHILDREN_THREADS)],
     threadgroup uint4 reduce_storage[FRONTIER_SELECT_SIMDGROUPS * (BLOCK_THREADS / TOP_CHILDREN_THREADS)],
     threadgroup float statistics[2 * (BLOCK_THREADS / TOP_CHILDREN_THREADS)],
-    threadgroup uint top_winners[2 * (BLOCK_THREADS / TOP_CHILDREN_THREADS)],
+    threadgroup uint top_winners[3 * (BLOCK_THREADS / TOP_CHILDREN_THREADS)],
     threadgroup uint winner_slot[FRONTIER_MAX_WIDTH],
     threadgroup uint node_candidate_depth[FRONTIER_MAX_WIDTH],
     const ThreadContext global_context,
@@ -71,8 +73,9 @@ PUBLIC KERNEL(WeaverSelect)(
     threadgroup uint* reduce_index = reduce_token + TOP_CHILDREN_SIMDGROUPS;
     threadgroup float& logit_max = statistics[block * 2];
     threadgroup float& log_sum = statistics[block * 2 + 1];
-    threadgroup uint& winner_token = top_winners[block * 2];
-    threadgroup uint& winner_index = top_winners[block * 2 + 1];
+    threadgroup uint& winner_token = top_winners[block * 3];
+    threadgroup uint& winner_index = top_winners[block * 3 + 1];
+    threadgroup uint& winner_key = top_winners[block * 3 + 2];
     const device float* candidate_logits = children_from_pool != 0u ? candidate_pool_logits : node_candidate_logits;
     const device uint* candidate_ids = children_from_pool != 0u ? candidate_pool_ids : node_candidate_ids;
     const bool row_active = row < rows && node_valid[row] != 0u &&
@@ -98,10 +101,6 @@ PUBLIC KERNEL(WeaverSelect)(
     const uint second_token = second_valid ? uint(candidate_ids[base + second_index]) : 0xffffffffu;
     // The sampler draws argmax(l / T + G) = argmax(l + T G): children are ranked by the logits plus the noise scaled
     // by the sampling temperature `noise_scale`.
-    const uint first_score =
-        first_valid ? top_k_score_key(first_logit + noise_scale * gumbel_noise(seed, first_token, vocab_size)) : 0u;
-    const uint second_score =
-        second_valid ? top_k_score_key(second_logit + noise_scale * gumbel_noise(seed, second_token, vocab_size)) : 0u;
     bool first_active = first_valid;
     bool second_active = second_valid;
 
@@ -137,6 +136,37 @@ PUBLIC KERNEL(WeaverSelect)(
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Rank the full pool before expanding the four children. Do not change
+    // logits consumed by the confidence head or the target's sampling noise.
+    auto rank_key = [&](uint index, uint token, float logit) {
+      const float noise = has_candidate_net ? target_gumbel_noise(seed, token, vocab_size)
+                                            : gumbel_noise(seed, token, vocab_size);
+      float score = logit + noise_scale * noise;
+      if (has_candidate_net) {
+        const float gap = candidate_logits[base + index] - candidate_logits[base];
+        METAL_PRAGMA_UNROLL
+        for (uint k = 0; k < 8; ++k) {
+          const device float* w = candidate_weights + 7 * k;
+          const float value = w[0] * (logit - logit_max) + w[1] * gap + w[2] * noise +
+                              w[3] * (log_sum - logit_max) + w[4] * float(depth) + w[5];
+          score += w[6] * max(value, 0.0f);
+        }
+      }
+      return top_k_score_key(score);
+    };
+    const uint first_score = first_valid ? rank_key(first_index, first_token, first_logit) : 0u;
+    const uint second_score = second_valid ? rank_key(second_index, second_token, second_logit) : 0u;
+    float path_sum = log_sum;
+    if (has_candidate_net) {
+      const float a = first_valid ? top_k_score_from_key(first_score) : -INFINITY;
+      const float b = second_valid ? top_k_score_from_key(second_score) : -INFINITY;
+      const float peak = threadgroup_cooperative_reduce<SimdReduceMax<float>, TOP_CHILDREN_THREADS>(
+          max(a,b), reduce_float, thread_context);
+      const float total = threadgroup_cooperative_reduce<SimdReduceSum<float>, TOP_CHILDREN_THREADS>(
+          exp(a - peak) + exp(b - peak), reduce_float, thread_context);
+      path_sum = log(total) + peak;
+    }
 
     // Final pruning weighs each edge by the pool softmax of logits plus the target's noise scaled by 1 / sigma.
     float first_prune_logit = -INFINITY;
@@ -204,6 +234,8 @@ PUBLIC KERNEL(WeaverSelect)(
         if (thread_context.simd_lane_id == 0) {
           winner_token = selected_token;
           winner_index = selected_index;
+          if (has_candidate_net)
+            winner_key = selected_score;
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -213,7 +245,7 @@ PUBLIC KERNEL(WeaverSelect)(
         if (slot < frontier_capacity) {
           const float winner_logit =
               candidate_logits[base + winner_index] + float(residual_logits[base + winner_index]);
-          const float model_logprob = winner_logit - log_sum;
+          const float model_logprob = (has_candidate_net ? top_k_score_from_key(winner_key) : winner_logit) - path_sum;
           const float path_logprob =
               as_type<float>(packed_tree[uint(TreeIdx::PathLogprobBits) * tree_slot_count + tree_slot]);
           const float cumulative_logprob = path_logprob + model_logprob;

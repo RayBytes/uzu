@@ -139,6 +139,7 @@ pub(super) fn fp_tile(
     k: u32,
     input_aligned: bool,
     gathered: bool,
+    parallel_injection: bool,
 ) -> GemvTile {
     // SG8 is the portable full-precision geometry; one output row per SIMD group for a single vector.
     let k_split = if input_aligned {
@@ -146,6 +147,11 @@ pub(super) fn fp_tile(
     } else {
         1
     };
+    // Deep, narrow residual injection otherwise gives the whole GPU two 4x4 tiles.
+    // Keep the same K partition and reduction order, but spread independent dots.
+    if parallel_injection && input_aligned && !gathered && m == 8 && n == 4 && k >= 4096 {
+        return tile(DEFAULT_NUM_SIMDGROUPS, k_split, 1);
+    }
     let results_per_simdgroup = if m == 1 {
         1
     } else {

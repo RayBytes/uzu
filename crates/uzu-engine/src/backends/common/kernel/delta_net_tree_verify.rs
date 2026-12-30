@@ -7,6 +7,18 @@ use crate::{
 
 pub const GDN_MAX_TREE_SIZE: u32 = 16;
 
+// Only Metal has the wide dispatch. Don't create its additional pipelines
+// for ordinary sessions, or advertise it on the other GPU backends.
+pub fn tree_capacity<B: Backend>() -> u32 {
+    static WIDE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("UZU_WIDE_LOOKUP").as_deref() == Ok("1"));
+    if B::NAME == "metal" && *WIDE {
+        32
+    } else {
+        GDN_MAX_TREE_SIZE
+    }
+}
+
 pub trait DeltaNetTreeVerify: Sized + Send + Sync {
     type Backend: Backend<Kernels: Kernels<DeltaNetTreeVerify = Self>>;
 
@@ -20,7 +32,7 @@ pub trait DeltaNetTreeVerify: Sized + Send + Sync {
         arguments: &TreeVerifyNewArguments,
     ) -> Result<Self, <Self::Backend as Backend>::Error>;
 
-    /// The caller must supply a tree size in `1..=GDN_MAX_TREE_SIZE`.
+    /// The caller must supply a tree size in `1..=tree_capacity::<Self::Backend>()`.
     fn encode(
         &self,
         arguments: TreeVerifyEncodeArguments<'_, Self::Backend>,

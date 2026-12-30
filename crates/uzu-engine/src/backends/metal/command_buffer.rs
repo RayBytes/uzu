@@ -41,9 +41,19 @@ impl CommandBuffer for MetalCommandBuffer {
     type Completed = MetalCommandBufferCompleted;
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Access {
     pub(super) range: Range<u64>,
     pub(super) write: bool,
+}
+
+impl Access {
+    fn conflicts(
+        self,
+        other: Self,
+    ) -> bool {
+        (self.write || other.write) && self.range.start < other.range.end && other.range.start < self.range.end
+    }
 }
 
 pub struct MetalCommandBufferEncoding {
@@ -53,6 +63,8 @@ pub struct MetalCommandBufferEncoding {
     pub(super) argument_table: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
     reads: RangeSet<u64>,
     writes: RangeSet<u64>,
+    recent: Option<Vec<Access>>,
+    after_barrier: bool,
     constant_allocator: Option<BumpAllocator<<Metal as Backend>::GlobalGpuBuffer>>,
     allocation_pool: Arc<<Metal as Backend>::AllocationPool>,
     pub(super) context: Arc<MetalContext>,
@@ -108,6 +120,8 @@ impl MetalCommandBufferEncoding {
             argument_table,
             reads: RangeSet::new(),
             writes: RangeSet::new(),
+            recent: (std::env::var("UZU_LINEAR_HAZARDS").as_deref() == Ok("1")).then(|| Vec::with_capacity(32)),
+            after_barrier: false,
             constant_allocator: Some(constant_allocator),
             allocation_pool,
             context,
@@ -116,24 +130,52 @@ impl MetalCommandBufferEncoding {
         })
     }
 
-    pub(super) fn access(
-        &mut self,
-        accesses: &[Access],
-    ) {
-        // TODO: more fine grained barriers
-        if accesses.iter().any(|access| {
-            self.writes.overlaps(&access.range.into()) || (access.write && self.reads.overlaps(&access.range.into()))
-        }) {
-            self.compute_encoder.barrier_after_encoder_stages_before_encoder_stages(
-                MTLStages::Dispatch,
-                MTLStages::Dispatch,
-                MTL4VisibilityOptions::Device,
-            );
+    pub(super) fn dispatched(&mut self) {
+        self.after_barrier = false;
+    }
+
+    pub(super) fn barrier(&mut self) {
+        // Consecutive persistent kernels share one device barrier at their boundary.
+        if self.after_barrier {
+            return;
+        }
+        self.after_barrier = true;
+        self.compute_encoder.barrier_after_encoder_stages_before_encoder_stages(
+            MTLStages::Dispatch,
+            MTLStages::Dispatch,
+            MTL4VisibilityOptions::Device,
+        );
+        if let Some(recent) = &mut self.recent {
+            recent.clear();
+        } else {
             self.reads.clear();
             self.writes.clear();
         }
+    }
 
-        for access in accesses {
+    pub(super) fn access(
+        &mut self,
+        accesses: &[Option<Access>],
+    ) {
+        // Decode usually has just a few bindings between dependency barriers.
+        // Scan the last dispatches together, not the bindings within one dispatch.
+        // For a long independent run a conservative extra barrier bounds the scan.
+        let barrier = if let Some(recent) = &self.recent {
+            recent.len() > 80 || accesses.iter().flatten().any(|a| recent.iter().any(|&b| a.conflicts(b)))
+        } else {
+            accesses.iter().flatten().any(|access| {
+                self.writes.overlaps(&access.range.into())
+                    || (access.write && self.reads.overlaps(&access.range.into()))
+            })
+        };
+        if barrier {
+            self.barrier();
+        }
+        if let Some(recent) = &mut self.recent {
+            recent.extend(accesses.iter().flatten().copied());
+            return;
+        }
+        for access in accesses.iter().flatten() {
             if access.write {
                 self.writes.insert(access.range.into());
             } else {
@@ -360,9 +402,11 @@ impl CommandBufferPending for MetalCommandBufferPending {
     type CommandBuffer = MetalCommandBuffer;
 
     async fn wait_until_completed(mut self) -> Result<MetalCommandBufferCompleted, MetalError> {
+        static EVENT_WAIT: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("UZU_EVENT_WAIT").as_deref() == Ok("1"));
         let start = std::time::Instant::now();
         let (gpu_execution_time, timestamps) = loop {
-            if start.elapsed() >= Duration::from_millis(50) {
+            if *EVENT_WAIT || start.elapsed() >= Duration::from_millis(50) {
                 break self.receiver.recv().await.map_err(|_| MetalError::CommandBufferWait)?;
             }
             match self.receiver.try_recv() {
@@ -394,3 +438,7 @@ impl CommandBufferCompleted for MetalCommandBufferCompleted {
         &self.timestamps
     }
 }
+
+#[cfg(test)]
+#[path = "../../../unit/backends/metal/access_test.rs"]
+mod access_test;

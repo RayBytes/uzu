@@ -15,6 +15,8 @@ using namespace metal;
 using uzu::moe::MoeExpertFormat;
 using uzu::moe::MoeRoutingMode;
 
+#include "moe_gguf.h"
+
 // Widening a uint4 packet as two bfloat4 beats one eight-wide vector by 0.3-0.6 us.
 METAL_FUNC float dot_packet(uint4 a, uint4 b) {
   return dot(float4(as_type<bfloat4>(a.xy)), float4(as_type<bfloat4>(b.xy))) +
@@ -103,7 +105,7 @@ struct ExpertSlice {
   const device uint* w;
   const device uchar* scales;
   const device uchar* zp;
-  uint in_dim, out_dim, groups, row_u32_stride;
+  uint in_dim, out_dim, gguf_row_bytes, row_u32_stride;
   MoeExpertFormat expert_format;
   float global_scale;
 
@@ -180,7 +182,7 @@ struct ExpertMatrix {
         nvfp4 ? nullptr : zero_points + size_t(e) * groups * (out_dim / 2),
         in_dim,
         out_dim,
-        groups,
+        0u,
         row_u32_stride,
         expert_format,
         nvfp4 ? global_scales[e] : 1.0f
@@ -203,6 +205,16 @@ METAL_FUNC ExpertSlice expert_projection(
                                    : (shared ? w.shared_down_weights : w.routed_down_weights);
   const device uchar* scales =
       UP ? (shared ? w.shared_up_scales : w.routed_up_scales) : (shared ? w.shared_down_scales : w.routed_down_scales);
+  if (ggml_moe::enabled(format)) {
+    const auto kind = shared ? MoeExpertFormat::GgufQ8 : (UP ? MoeExpertFormat::GgufQ5K : format);
+    uint rows = UP ? out_dim / 2 : out_dim;
+    uint stride = ggml_moe::stride(kind, in_dim);
+    size_t base = size_t(shared ? expert : expert - num_shared) * rows * stride;
+    return ExpertSlice{
+        reinterpret_cast<const device uint*>(weights + base), UP ? scales + base : nullptr, nullptr,
+        in_dim, rows, stride, in_dim / 8, kind, 1.0f
+    };
+  }
   const device uchar* zeros = UP ? (shared ? w.shared_up_zero_points : w.routed_up_zero_points)
                                  : (shared ? w.shared_down_zero_points : w.routed_down_zero_points);
   const device float* globals = UP ? (shared ? w.shared_up_global_scales : w.routed_up_global_scales)
@@ -685,14 +697,16 @@ METAL_FUNC void project_nax(
     uint row0,
     uint lane,
     InputRow input_row,
-    Store store
+    Store store,
+    bool low_only = false,
+    bool small_affine = false
 ) {
   ushort2 cell = lane_cell(lane);
   auto token_row = [&](uint p, uint h) { return p * 16 + cell.x + h * 8; };
-  uint input_bases[PANELS][2], weight_rows[2];
+  const uint weight_rows[2] = {row0 + cell.x, row0 + cell.x + 8u};
+  uint input_bases[PANELS][2];
   UZU_UNROLL(full)
-  for (uint h = 0; h < 2; ++h) {
-    weight_rows[h] = row0 + cell.x + h * 8;
+  for (uint h = 0; h < (low_only ? 1u : 2u); ++h) {
     UZU_UNROLL(full)
     for (uint p = 0; p < PANELS; ++p) {
       auto pair = w.token_slot(grouped_pairs, min(token_row(p, h), w.chunk_m - 1));
@@ -723,12 +737,12 @@ METAL_FUNC void project_nax(
       b0[k] = mat.unpack<true>(words[k * 2], origin[0], weight_rows[0], g * 8 + k * 4 + cell.y);
       b1[k] = mat.unpack<true>(words[k * 2 + 1], origin[1], weight_rows[1], g * 8 + k * 4 + cell.y);
     }
-    float4 scale =
-        mat.expert_format == MoeExpertFormat::Nvfp4
-            ? float4(mat.global_scale)
-            : float4(
-                  *reinterpret_cast<const device bfloat4*>(mat.affine_scales() + g * mat.out_dim + row0 + cell.y * 4)
-              );
+    float4 scale(mat.global_scale);
+    if (mat.expert_format != MoeExpertFormat::Nvfp4) {
+      // One visit per expert tile: preserve L2 for reusable activations.
+      const auto p = reinterpret_cast<const device bfloat4*>(mat.affine_scales() + g * mat.out_dim + row0 + cell.y * 4);
+      scale = float4(small_affine ? load_cache_control<CachePolicy::BypassL1L2>(p) : *p);
+    }
     UZU_UNROLL(full)
     for (uint p = 0; p < PANELS; ++p) {
       BF16x8 a0[2], a1[2];
@@ -736,7 +750,10 @@ METAL_FUNC void project_nax(
       for (uint k = 0; k < slices; ++k) {
         uint pkt = g * 8 + k * 4 + cell.y;
         a0[k] = as_type<BF16x8>(input[input_bases[p][0] + pkt]);
-        a1[k] = as_type<BF16x8>(input[input_bases[p][1] + pkt]);
+        // Up to eight tokens use only the low half of an M5 matrix tile.
+        // Duplicate the low operand instead of loading another (discarded) row.
+        a1[k] = small_affine ? BF16x8(a0[k].hi, a0[k].lo)
+                             : (low_only ? a0[k] : as_type<BF16x8>(input[input_bases[p][1] + pkt]));
       }
       Tile<16> product = {};
       UZU_UNROLL(full)
@@ -745,27 +762,84 @@ METAL_FUNC void project_nax(
         product = fgemm16x16x16(BF16x8(a0[k].hi, a1[k].hi), F16x8(b0[k].hi, b1[k].hi), product);
       }
       sums[p].lo = fma(scale, product.lo, sums[p].lo);
-      sums[p].hi = fma(scale, product.hi, sums[p].hi);
+      if (!low_only)
+        sums[p].hi = fma(scale, product.hi, sums[p].hi);
     }
   };
-  if constexpr (PANELS == 1) {
-    UZU_UNROLL(2)
+  if (ggml_moe::enabled(mat.expert_format)) {
+    const device uchar* plane = row0 >= mat.out_dim ? mat.scales : reinterpret_cast<const device uchar*>(mat.w);
+    auto first = plane + (row0 % mat.out_dim) * mat.gguf_row_bytes;
+    auto dot_pair = [&](uint k, thread F16x8 (&b)[2][2]) {
+      UZU_UNROLL(full)
+      for (uint p = 0; p < PANELS; ++p) {
+        BF16x8 a0[2], a1[2];
+        UZU_UNROLL(full)
+        for (uint j = 0; j < 2; ++j) {
+          uint pkt = k / 8 + cell.y + j * 4;
+          a0[j] = as_type<BF16x8>(input[input_bases[p][0] + pkt]);
+          a1[j] = low_only ? a0[j] : as_type<BF16x8>(input[input_bases[p][1] + pkt]);
+        }
+        UZU_UNROLL(full)
+        for (uint j = 0; j < 2; ++j) {
+          sums[p] = fgemm16x16x16(BF16x8(a0[j].lo, a1[j].lo), F16x8(b[j][0].lo, b[j][1].lo), sums[p]);
+          sums[p] = fgemm16x16x16(BF16x8(a0[j].hi, a1[j].hi), F16x8(b[j][0].hi, b[j][1].hi), sums[p]);
+        }
+      }
+    };
+    auto project_tiles = [&](auto tile) {
+      UZU_UNROLL(1)
+      for (uint g = 0; g < mat.in_dim / 256; ++g) {
+        tile.load(first, g, cell);
+        UZU_UNROLL(full)
+        for (uint pair = 0; pair < 4; ++pair) {
+          F16x8 b[2][2];
+          tile.unpack(pair, lane, cell, b);
+          dot_pair(g * 256 + pair * 64, b);
+        }
+      }
+    };
+    if (mat.expert_format == MoeExpertFormat::GgufQ8) {
+      UZU_UNROLL(1)
+      for (uint k = 0; k < mat.in_dim; k += 64) {
+        F16x8 b[2][2];
+        UZU_UNROLL(full)
+        for (uint r = 0; r < 2; ++r) {
+          auto row = first + (cell.x + r * 8) * mat.gguf_row_bytes;
+          UZU_UNROLL(full)
+          for (uint j = 0; j < 2; ++j)
+            b[j][r] = ggml_moe::q8(row, k + j * 32 + cell.y * 8);
+        }
+        dot_pair(k, b);
+      }
+    } else if (mat.expert_format == MoeExpertFormat::GgufQ6K) {
+      project_tiles(ggml_moe::Tile<true>{});
+    } else {
+      project_tiles(ggml_moe::Tile<false>{});
+    }
+  } else if (small_affine && mat.in_dim % 256u == 0u) {
+    UZU_UNROLL(4)
     for (uint g = 0; g < mat.in_dim / 64; ++g)
       accumulate_group(g, 2);
   } else {
-    UZU_UNROLL(1)
-    for (uint g = 0; g < mat.in_dim / 64; ++g)
-      accumulate_group(g, 2);
+    if constexpr (PANELS == 1) {
+      UZU_UNROLL(2)
+      for (uint g = 0; g < mat.in_dim / 64; ++g)
+        accumulate_group(g, 2);
+    } else {
+      UZU_UNROLL(1)
+      for (uint g = 0; g < mat.in_dim / 64; ++g)
+        accumulate_group(g, 2);
+    }
+    if (mat.in_dim % 64)
+      accumulate_group(mat.in_dim / 64, 1);
   }
-  if (mat.in_dim % 64)
-    accumulate_group(mat.in_dim / 64, 1);
 
   UZU_UNROLL(full)
   for (uint p = 0; p < PANELS; ++p) {
     UZU_UNROLL(full)
     for (uint h = 0; h < 2; ++h) {
       uint i = token_row(p, h);
-      if (i < w.chunk_m)
+      if ((!low_only || h == 0) && i < w.chunk_m)
         store(i, cell.y * 4, h ? sums[p].hi : sums[p].lo);
     }
   }

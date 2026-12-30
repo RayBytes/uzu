@@ -113,8 +113,13 @@ impl MoeKernel for MetalMoeKernel {
             activation,
             expert_format,
         };
+        if expert_format.is_gguf() && !context.supports_mxu {
+            return Err(MetalError::GgufNeedsMxu);
+        }
         let mega = context.supports_dynamic_caching.then(MoeMega::default);
-        let staged = MoeStaged::new(context, &shape, mega.is_none())?;
+        // MXU staged down writes atomic sums into one zeroed row per token.
+        // The direct (separate expert rows) layout is only for non-MXU GPUs.
+        let staged = MoeStaged::new(context, &shape, mega.is_none() && !context.supports_mxu)?;
         Ok(Self {
             shape,
             mega,
@@ -126,12 +131,23 @@ impl MoeKernel for MetalMoeKernel {
         &self,
         router: &mut GlobalGpuBuffer,
         routed_up: &mut GlobalGpuBuffer,
+        routed_up_scales: &mut GlobalGpuBuffer,
         routed_down: &mut GlobalGpuBuffer,
         shared_up: Option<&mut GlobalGpuBuffer>,
         shared_down: Option<&mut GlobalGpuBuffer>,
         context: &MetalContext,
     ) -> Result<(), MetalError> {
-        MoeMega::prepare_weights(&self.shape, router, routed_up, routed_down, shared_up, shared_down, context).await
+        MoeMega::prepare_weights(
+            &self.shape,
+            router,
+            routed_up,
+            routed_up_scales,
+            routed_down,
+            shared_up,
+            shared_down,
+            context,
+        )
+        .await
     }
 
     fn encode(
@@ -142,9 +158,21 @@ impl MoeKernel for MetalMoeKernel {
         batch_dim: u32,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
+        self.encode_with_trie(input, weights, output, batch_dim, None, command_buffer)
+    }
+
+    fn encode_with_trie(
+        &self,
+        input: &ScratchBuffer,
+        weights: MoeWeights<'_, Metal>,
+        output: &mut ScratchBuffer,
+        batch_dim: u32,
+        trie: Option<&GlobalGpuBuffer>,
+        command_buffer: &mut MetalCommandBufferEncoding,
+    ) -> Result<(), MetalError> {
         let mut expert_ids =
             command_buffer.allocate_scratch_for_shape(&self.shape.routing_shape(batch_dim), DataType::U32)?;
-        self.encode_inner(input, weights, output, batch_dim, &mut expert_ids, command_buffer)
+        self.encode_inner(input, weights, output, batch_dim, trie, &mut expert_ids, command_buffer)
     }
 }
 
@@ -155,6 +183,7 @@ impl MetalMoeKernel {
         weights: MoeWeights<'_, Metal>,
         output: &mut ScratchBuffer,
         batch_dim: u32,
+        trie: Option<&GlobalGpuBuffer>,
         expert_ids: impl BufferMut<Backend = Metal>,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MetalError> {
@@ -170,7 +199,7 @@ impl MetalMoeKernel {
         if let Some(mega) = &self.mega
             && batch_dim <= MEGA_MAX_BATCH
         {
-            mega.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
+            mega.encode(&self.shape, input, weights, output, batch_dim, trie, intermediates, command_buffer)
         } else {
             self.staged.encode(&self.shape, input, weights, output, batch_dim, intermediates, command_buffer)
         }

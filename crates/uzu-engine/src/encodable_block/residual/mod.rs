@@ -7,7 +7,7 @@ use thiserror::Error;
 use self::{
     additive::AdditiveResidualConnection,
     block_attention::{BlockAttnResConnection, BlockAttnResHead},
-    gated::{GatedResidualConnection, GatedResidualHead},
+    gated::{FusedGatedConnection, GatedResidualConnection, GatedResidualHead, PendingGatedWrite},
 };
 use crate::{
     backends::common::{
@@ -27,6 +27,11 @@ use crate::{
 pub enum ResidualStream<B: Backend> {
     /// One buffer holding the additive residual or all of the gated residual paths.
     Single(B::ScratchBuffer),
+    /// The next fused reader can consume a pending update without a separate dispatch.
+    Gated {
+        stream: B::ScratchBuffer,
+        pending: Option<PendingGatedWrite<B>>,
+    },
     AttentionBlocks {
         blocks: B::ScratchBuffer,
         blocks_len: usize,
@@ -36,16 +41,22 @@ pub enum ResidualStream<B: Backend> {
 }
 
 impl<B: Backend> ResidualStream<B> {
+    pub fn materialize(&mut self, command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding) {
+        if let Self::Gated { stream, pending } = self && let Some(write) = pending.take() {
+            write.flush(stream, command_buffer);
+        }
+    }
+
     pub fn into_single(self) -> Option<B::ScratchBuffer> {
         match self {
-            Self::Single(buf) => Some(buf),
+            Self::Single(buf) | Self::Gated { stream: buf, pending: None } => Some(buf),
             _ => None,
         }
     }
 
     pub fn as_single(&self) -> Option<&B::ScratchBuffer> {
         match self {
-            Self::Single(buf) => Some(buf),
+            Self::Single(buf) | Self::Gated { stream: buf, pending: None } => Some(buf),
             _ => None,
         }
     }
@@ -87,6 +98,7 @@ pub enum ResidualEncodeError<B: Backend> {
 pub enum ResidualConnection<B: Backend> {
     Additive(AdditiveResidualConnection<B>),
     Gated(GatedResidualConnection<B>),
+    FusedGated(Box<FusedGatedConnection<B>>),
     BlockAttention(BlockAttnResConnection<B>),
 }
 
@@ -104,6 +116,12 @@ impl<B: Backend> ResidualConnection<B> {
             (AnyResidualConfig::AdditiveResidualConfig(_), None, None) => Self::Additive(
                 AdditiveResidualConnection::new(model_dim, context, data_type).map_err(ResidualNewError::Backend)?,
             ),
+            (AnyResidualConfig::GatedResidualConfig(config), None, input_rht)
+                if FusedGatedConnection::<B>::enabled(model_dim, data_type, config) => {
+                    Self::FusedGated(Box::new(
+                        FusedGatedConnection::new(model_dim, config, input_rht, parameter_tree, context).await?,
+                    ))
+                }
             (AnyResidualConfig::GatedResidualConfig(config), None, input_rht) => Self::Gated(
                 GatedResidualConnection::new(model_dim, data_type, config, input_rht, parameter_tree, context).await?,
             ),
@@ -138,6 +156,9 @@ impl<B: Backend> ResidualConnection<B> {
                 command_buffer,
                 body,
             )?),
+            Self::FusedGated(connection) => {
+                connection.encode(stream, row_count, pre_norm, input_capture, command_buffer, body)?
+            },
             Self::Gated(connection) => ResidualStream::Single(connection.encode(
                 stream.into_single().unwrap(),
                 row_count,
@@ -266,17 +287,18 @@ impl<B: Backend> ResidualHead<B> {
     /// Snapshots one feature row per token. Gated residuals average their streams.
     pub fn capture_hidden_feature(
         &self,
-        stream: &ResidualStream<B>,
+        stream: &mut ResidualStream<B>,
         row_count: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, B::Error> {
-        match (self, stream) {
-            (Self::Additive, ResidualStream::Single(stream)) => {
+        stream.materialize(command_buffer);
+        match (self, stream.as_single()) {
+            (Self::Additive, Some(stream)) => {
                 let mut copy = command_buffer.allocate_scratch(stream.size())?;
                 command_buffer.encode_copy(stream, &mut copy);
                 Ok(copy)
             },
-            (Self::Gated(head), ResidualStream::Single(stream)) => {
+            (Self::Gated(head), Some(stream)) => {
                 head.average_residuals(stream, row_count, command_buffer)
             },
             _ => unreachable!("hidden feature capture requires an additive or gated residual stream"),

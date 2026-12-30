@@ -301,3 +301,24 @@ fn test_no_bias_f16() {
 fn test_no_bias_bf16() {
     test_no_bias::<bf16>();
 }
+
+#[uzu_test]
+fn test_unaligned_bias_and_tail() {
+    for cols in [1usize, 2, 5, 13, 31] {
+        let (data, bias) = get_input::<f32>(3, cols);
+        let input = Input {
+            input: data.into_boxed_slice(),
+            bias: bias.into_boxed_slice(),
+            num_cols: cols as u32,
+            length: (3 * cols) as u32,
+            scale: 0.5,
+        };
+        for (in_place, has_bias) in [(false, true), (true, true), (true, false)] {
+            let expected = get_output::<f32, Cpu>(&input, in_place, has_bias);
+            for_each_non_cpu_backend!(|B| {
+                let actual = get_output::<f32, B>(&input, in_place, has_bias);
+                assert_eq_float::<f32>(&expected, &actual, 1e-5, "odd-width tensor add");
+            });
+        }
+    }
+}

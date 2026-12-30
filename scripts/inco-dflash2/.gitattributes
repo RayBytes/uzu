@@ -1,0 +1,2 @@
+# Little-endian selector coefficients must not undergo line ending conversion.
+*.f32 binary
