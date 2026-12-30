@@ -1,23 +1,40 @@
-# uzu, with Inco's DFlash2 drafter for Qwen4-35B-A3B
+# uzu with DSpine2 and DFlash2 for Qwen4-35B-A3B
 
-This is a (slop) fork of [Mirai's uzu](https://github.com/trymirai/uzu) that runs
-[Inco's DFlash2 draft](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) as the speculator of Mirai's
-Qwen4-35B-A3B-M: DFlash2's candidate selector, the hidden-state capture its training used, and an online acceptance
-model. I don't back the code quality, but the performance indeed is real!
+This fork of [Mirai's uzu](https://github.com/trymirai/uzu) runs
+[Tencent's DSpine2](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8)
+and [Inco's DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
+on Metal. The C30 hybrid uses one drafter at a time, favoring DSpine2
+for long contexts and structured commands. Mirai-M verifies the tokens.
 
-On Mirai's release benchmark it decodes around 7% faster than stock uzu on an M5 Pro (~160 vs ~149
-tok/s), and 8–18% faster in long-context and greedy runs.
+On a 16-GPU-core M5 Pro with 48 GB, the fork averaged **179.9 tok/s**
+on Mirai Fast versus **150.5 tok/s** on stock uzu 0.7.16 (+19.5%).
+The five coding/agent prompts averaged **214.2 vs 178.5 tok/s**.
+These are local decode rates for the whole fork, including verifier and
+kernel changes, not a drafter-only speedup or a measure of answer quality.
+
+## Run the hybrid
+
+Use the Rust nightly toolchain, Xcode with the Metal compiler, Python 3
+with NumPy and the Hugging Face CLI (`hf`). Choose a fresh model directory
+outside the checkout. Allow about 35 GB for model files, plus build space.
 
 ```sh
-cargo build --release -p cli
-scripts/inco-dflash2/setup.sh models/Qwen4-35B-A3B-M-inco
-target/release/cli server --model models/Qwen4-35B-A3B-M-inco --port 8013
+cargo +nightly build --locked --release -p cli
+bash scripts/dspine2/setup.sh "$HOME/models/uzu-c30"
+
+INCO_DIR="$HOME/models/uzu-c30/inco-light" DSPINE_DIR="$HOME/models/uzu-c30/dspine2" \
+  bash scripts/inco-dflash2/dual.sh --c30 --port 8013
 ```
 
-Details, results and client setup (OpenCode, Pi, Claude Code): [docs/inco-dflash2.md](docs/inco-dflash2.md).
-The rest of this README is upstream's!
+Run setup only once. The OpenAI-compatible endpoint is
+`http://127.0.0.1:8013/v1`, model `inco-light`. Use `--c30-cache` to
+reuse a prefix checkpoint on retries and edits to long prompts.
+For OpenCode, Pi or Claude Code, use that model ID instead
+of the standalone example's ID in the [client guide](docs/inco-dflash2.md#clients).
 
-(will be updating personally from time to time as I merge stuff from upstream. Ideally, want to further also include features I want in mainline uzu, like multiple concurrent streams, and more)
+[Setup options and measurements](scripts/dspine2/README.md) |
+[Standalone Inco](docs/inco-dflash2.md). The README below is upstream's;
+installing the upstream Homebrew package does **not** install this fork.
 
 ---
 

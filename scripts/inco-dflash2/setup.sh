@@ -9,9 +9,9 @@
 set -euo pipefail
 
 out=${1:-models/Qwen4-35B-A3B-M-inco}
-speculator_repo=${SPECULATOR_REPO:-FygcJoe/Qwen4-35B-A3B-DFlash2-uzu}
+speculator_repo=${SPECULATOR_REPO:-RayBytes/Qwen4-35B-A3B-DFlash2-uzu}
 
-mkdir -p "$out"
+mkdir -p "$out/assets"
 out=$(cd "$out" && pwd)
 
 # 1. The target checkpoint.

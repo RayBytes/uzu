@@ -1,0 +1,12 @@
+{
+  "tree_budget": 8,
+  "max_tree_depth": 8,
+  "dflash_depth_override": 8,
+  "construction_method": {
+    "type": "Weaver",
+    "rounds": 8,
+    "expand_per_round": 4,
+    "expand_width": 4,
+    "prompt_lookup": true
+  }
+}

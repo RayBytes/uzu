@@ -1,0 +1,18 @@
+{
+  "tree_budget": 8,
+  "max_tree_depth": 8,
+  "dflash_depth_override": 8,
+  "draft_rows": 97920,
+  "construction_method": {
+    "type": "Selector",
+    "candidates": 32,
+    "max_children": 4,
+    "noise_gain": 0.8,
+    "noise_decay": 0.2,
+    "noise_cap": 4.0,
+    "sampled_transition_gain": 0.75,
+    "sampled_min_path": 0.06,
+    "sampled_yield_guard": 3.5,
+    "prompt_lookup": true
+  }
+}
