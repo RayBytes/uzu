@@ -61,6 +61,7 @@ impl LinearizeTreeKernel for VkLinearizeTree {
     fn new(
         context: &VkContext,
         with_seeds: bool,
+        _slots_per_thread: u32,
     ) -> Result<Self, Error> {
         LinearizeTreeVulkanKernel::new(context, with_seeds).map(Self)
     }
@@ -75,6 +76,7 @@ impl LinearizeTreeKernel for VkLinearizeTree {
         _stack: impl BufferMut<Backend = Vulkan>,
         tree_slot_count: u32,
         frontier_capacity: u32,
+        min_log_path: f32,
         budget: u32,
         prng_seed: u64,
         root_position: u32,
@@ -88,6 +90,7 @@ impl LinearizeTreeKernel for VkLinearizeTree {
             seeds,
             tree_slot_count,
             frontier_capacity,
+            min_log_path,
             budget,
             prng_seed as u32,
             (prng_seed >> 32) as u32,

@@ -26,10 +26,12 @@ import generated.trie;
   RWStructuredBuffer<uint32_t> stack,
   uint32_t tree_slot_count,
   uint32_t frontier_capacity,
+  float min_log_path,
   uint32_t budget,
   uint64_t prng_seed,
   uint32_t root_position,
   [[Specialize]] bool with_seeds,
+  [[Specialize]] uint32_t slots_per_thread,
   [[Threads("(8 * 32)")]] uint32_t tid,
 ) {
   // TODO

@@ -41,8 +41,10 @@ pub fn weaver_select<const BLOCK_THREADS: u32>(
     candidate_depth_count: u32,
     noise_scale: f32,
     #[optional(has_prune_noise)] prune_noise_scale: Option<f32>,
+    #[optional(has_candidate_net)] candidate_weights: Option<*const f32>,
     #[specialize] mode: WeaverSelectionMode,
     #[specialize] has_prune_noise: bool,
+    #[specialize] has_candidate_net: bool,
 ) {
     if mode != WeaverSelectionMode::Frontier
         && candidates != 0
@@ -87,7 +89,25 @@ pub fn weaver_select<const BLOCK_THREADS: u32>(
             // The sampler draws argmax(l / T + G) = argmax(l + T G): children are ranked by the logits plus the noise
             // scaled by the sampling temperature `noise_scale`.
             let perturbed = (0..candidates)
-                .map(|index| logits[index] + noise_scale * gumbel_float(seed, revidx(token(index), vocab_size)))
+                .map(|index| {
+                    let noise = gumbel_float(seed, revidx(token(index), vocab_size));
+                    let mut score = logits[index] + noise_scale * noise;
+                    if has_candidate_net {
+                        let weights = candidate_weights.unwrap();
+                        let gap = unsafe { *candidate_logits.add(base + index) - *candidate_logits.add(base) };
+                        let params = unsafe { std::slice::from_raw_parts(weights, 56) };
+                        for w in params.chunks_exact(7) {
+                            let value = w[0] * (logits[index] - max)
+                                + w[1] * gap
+                                + w[2] * noise
+                                + w[3] * (log_sum - max)
+                                + w[4] * depth as f32
+                                + w[5];
+                            score += w[6] * value.max(0.0);
+                        }
+                    }
+                    score
+                })
                 .collect::<Vec<_>>();
             // Final pruning weighs each edge by the pool softmax of logits plus the target's noise scaled by 1 / sigma.
             let prune = has_prune_noise.then(|| {
@@ -100,6 +120,12 @@ pub fn weaver_select<const BLOCK_THREADS: u32>(
                     prune_logits.iter().map(|value| (value - prune_max).exp()).sum::<f32>().ln() + prune_max;
                 (prune_logits, prune_log_sum)
             });
+            let (path_logits, path_sum) = if has_candidate_net {
+                let peak = perturbed.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                (&perturbed, peak + perturbed.iter().map(|v| (v - peak).exp()).sum::<f32>().ln())
+            } else {
+                (&logits, log_sum)
+            };
             let mut indices = (0..candidates).collect::<Vec<_>>();
             indices.sort_by(|&left, &right| {
                 perturbed[right].total_cmp(&perturbed[left]).then_with(|| token(left).cmp(&token(right)))
@@ -109,7 +135,7 @@ pub fn weaver_select<const BLOCK_THREADS: u32>(
                 if slot >= frontier_capacity {
                     continue;
                 }
-                let model_logprob = logits[index] - log_sum;
+                let model_logprob = path_logits[index] - path_sum;
                 unsafe {
                     let path_logprob = f32::from_bits(
                         *packed_tree.add(TreeIdx::PathLogprobBits as usize * tree_slot_count + tree_slot),

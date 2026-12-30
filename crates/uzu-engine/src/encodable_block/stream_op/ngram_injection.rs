@@ -62,6 +62,26 @@ pub struct NGramInjectionState<B: Backend> {
 }
 
 impl<B: Backend> NGramInjectionState<B> {
+    pub(crate) fn copy_prefix(
+        &mut self,
+        copy: &mut crate::encodable_block::prefix::PrefixCopy<'_, B>,
+    ) -> bool {
+        if copy.restoring() {
+            self.pending_tokens.clear();
+            self.row_buffers.clear();
+            self.pending_rows = None;
+            self.suffix_status = None;
+            self.is_empty = false;
+            let start = copy.tokens.len().saturating_sub(self.history_length);
+            self.history.clear();
+            self.history.extend(copy.tokens[start..].iter().map(|&id| id as u32));
+        } else if self.is_empty || self.suffix_status.is_some() || !self.pending_tokens.is_empty() {
+            return false;
+        }
+        copy.buffer(&mut self.conv_state);
+        true
+    }
+
     pub fn encode_accept(
         &mut self,
         accepted_indices: &[u32],
@@ -284,6 +304,8 @@ impl<B: Backend> NGramInjection<B> {
                         Some(mode),
                         Some(method),
                         hadamard_size,
+                        false,
+                        true,
                     )
                     .map_err(StreamOpNewError::Backend)?,
                     output_signs: if hadamard_size != 0 {
@@ -308,6 +330,11 @@ impl<B: Backend> NGramInjection<B> {
             None => size_for_shape(&[1, row_dim], data_type),
             Some(records) => records.code_bytes + records.scale_bytes + records.correction_bytes,
         };
+        if records_tree.is_gguf("records")
+            && (data_type != DataType::BF16 || row_dim != 128 || quantized_records.is_some())
+        {
+            return unsupported("GGUF n-gram records require 128 BF16 output columns".into());
+        }
         let ngram_embedding = EmbeddingTableDisk::load(num_rows, record_bytes, records_tree, files).await?;
         let key_projection = <dyn Linear<B>>::new(
             config.embedding_dim,
@@ -495,6 +522,7 @@ impl<B: Backend> NGramInjection<B> {
             let biases = corrections.as_ref().filter(|_| quantized.method == QuantizationMethod::ScaleBias);
             quantized.lookup_kernel.encode(
                 &ids,
+                None::<&B::GlobalGpuBuffer>,
                 &codes,
                 Some(&scales),
                 zero_points,
@@ -506,6 +534,7 @@ impl<B: Backend> NGramInjection<B> {
                 &mut embeddings,
                 num_tokens * heads,
                 num_tokens * heads,
+                0,
                 0,
                 self.embedding_dim / heads,
                 1.0,

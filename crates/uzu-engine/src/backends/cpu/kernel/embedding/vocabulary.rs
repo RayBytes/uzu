@@ -3,6 +3,28 @@ use uzu_engine_macros::kernel;
 
 use crate::data_type::DataTypeRepr;
 
+#[kernel(GatherDraftFeatures)]
+pub fn gather_draft_features(
+    a: *const u32,
+    b: *const u32,
+    c: *const u32,
+    d: *const u32,
+    e: *const u32,
+    rows: *const u32,
+    output: *mut u32,
+    blocks: u32,
+    packed_rows: u32,
+) {
+    let words = blocks as usize * 4;
+    let layers = [a, b, c, d, e];
+    for dst in 0..packed_rows as usize {
+        unsafe {
+            let src = *rows.add(dst / 5) as usize;
+            std::ptr::copy_nonoverlapping(layers[dst % 5].add(src * words), output.add(dst * words), words);
+        }
+    }
+}
+
 #[kernel(MapTokenIds)]
 pub fn map_token_ids(
     ids: *const u32,

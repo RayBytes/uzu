@@ -539,10 +539,10 @@ pub enum RowPositionsError<B: Backend> {
 }
 
 pub struct RowPositions<B: Backend> {
-    row_positions: B::GlobalGpuBuffer,
+    pub(crate) row_positions: B::GlobalGpuBuffer,
     /// The token of each stored row: the inverse of `row_positions`.
     physical_tokens: Box<[u32]>,
-    size: u32,
+    pub(crate) size: u32,
     map: <B::Kernels as Kernels>::MapTokenIdsKernel,
     gather: <B::Kernels as Kernels>::GatherVocabularyLogitsKernel,
 }

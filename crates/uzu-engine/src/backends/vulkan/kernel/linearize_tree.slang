@@ -167,6 +167,7 @@ func LinearizeTree(
   [[Optional("with_seeds")]] Ptr<uint, Access.ReadWrite> seeds,
   uint tree_slot_count,
   uint frontier_capacity,
+  float min_log_path,
   uint budget,
   uint prng_seed_low,
   uint prng_seed_high,
@@ -237,6 +238,9 @@ func LinearizeTree(
       break;
     }
     let best_score = keep_nan ? asfloat(0x7fc00000u) : asfloat(float_order_bits(winner.x));
+    if (kept >= 2 && best_score < min_log_path) {
+      break;
+    }
     if (tid == 0) {
       linearize_slots[kept] = uint16_t(best);
     }

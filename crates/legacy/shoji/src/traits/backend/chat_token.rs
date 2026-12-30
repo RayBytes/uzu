@@ -59,6 +59,17 @@ pub trait Instance:
         StreamMetrics = StreamMetrics,
     >
 {
+    /// Reuse a nonempty, exact text prefix after the previous turn diverged.
+    /// Return the number of consumed IDs, strictly less than the prompt length.
+    /// On a miss leave the state untouched.
+    fn rewind_prefix(
+        &self,
+        _state: &mut dyn super::State,
+        _prompt: &[u64],
+    ) -> Option<usize> {
+        None
+    }
+
     fn with_config(
         &self,
         config: ChatConfig,

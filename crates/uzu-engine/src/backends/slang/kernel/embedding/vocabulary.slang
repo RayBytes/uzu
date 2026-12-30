@@ -1,5 +1,24 @@
 import definitions;
 
+[[Public]] [[Kernel]] func GatherDraftFeatures(
+  StructuredBuffer<uint> a,
+  StructuredBuffer<uint> b,
+  StructuredBuffer<uint> c,
+  StructuredBuffer<uint> d,
+  StructuredBuffer<uint> e,
+  StructuredBuffer<uint> rows,
+  RWStructuredBuffer<uint> output,
+  uint blocks,
+  uint packed_rows,
+  [[Axis("blocks * 4", "128")]] uint col,
+  [[Axis("packed_rows", "1")]] uint dst,
+) {
+  let layer = dst % 5;
+  let src = rows[dst / 5] * blocks * 4 + col;
+  output[dst * blocks * 4 + col] = layer == 0 ? a[src] : layer == 1 ? b[src] :
+    layer == 2 ? c[src] : layer == 3 ? d[src] : e[src];
+}
+
 [[Public]] [[Kernel]] func MapTokenIds(
   StructuredBuffer<uint> ids,
   StructuredBuffer<uint> mapping,

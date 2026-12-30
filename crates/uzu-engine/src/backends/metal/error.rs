@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum MetalError {
     #[error("Cannot open device")]
     CannotOpenDevice,
+    #[error("GGUF experts require Metal matrix acceleration (M5 or newer)")]
+    GgufNeedsMxu,
     #[error("Cannot create residency set: {0}")]
     CannotCreateResidencySet(String),
     #[error("Cannot start GPU capture: {0}")]

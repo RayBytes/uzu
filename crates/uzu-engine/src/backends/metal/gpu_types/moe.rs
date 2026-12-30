@@ -81,6 +81,25 @@ impl MoeMatmul {
             16 * 64
         }
     }
+
+    pub fn staged_gate_up_workers(
+        self,
+        grouped: bool,
+        int8_mxu: bool,
+        gpu_core_count: u32,
+    ) -> u32 {
+        let workers_per_core = if grouped && int8_mxu && gpu_core_count >= 20 {
+            8
+        } else if grouped && int8_mxu && gpu_core_count == 16 && std::env::var("UZU_MOE_PREFILL").as_deref() == Ok("1")
+        {
+            // The 16-core M5 Pro benefits from more concurrent gate/up
+            // tiles on grouped prompt batches, but not more down workers.
+            6
+        } else {
+            4
+        };
+        workers_per_core * gpu_core_count
+    }
 }
 
 #[gpu_type]

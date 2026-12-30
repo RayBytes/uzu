@@ -89,8 +89,10 @@ fn verify<B: Backend>(
         DataType::BF16,
         if n <= 8 {
             8
-        } else {
+        } else if n <= 16 {
             16
+        } else {
+            32
         },
         has_bias,
         act,
@@ -223,11 +225,15 @@ fn test_tree_verify() {
         (8, true, SILU, true),
         (9, true, SIGMOID, false),
         (16, false, SILU, true),
+        (32, false, SILU, true),
     ];
     for (n, branching, act, has_bias) in cases {
         let nodes = trie_nodes(n, branching);
         let cpu = verify::<Cpu>(&nodes, has_bias, act);
         for_each_non_cpu_backend!(|B| {
+            if n > 16 && B::NAME != "metal" {
+                continue;
+            }
             let gpu = verify::<B>(&nodes, has_bias, act);
             for (name, (cpu, gpu)) in ["o", "k", "v", "beta", "decay"].into_iter().zip(cpu.iter().zip(&gpu)) {
                 let message = format!("{} {name} n={n} branching={branching} {act:?}", B::NAME);

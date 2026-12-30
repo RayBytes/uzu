@@ -54,6 +54,8 @@ pub enum ParameterLoaderError<B: Backend> {
     },
     #[error("Unread tensors: {0:?}")]
     UnreadTensors(Vec<String>),
+    #[error("Invalid GGUF companion: {0}")]
+    InvalidGguf(String),
     #[error("Backend error: {0}")]
     BackendError(#[source] B::Error),
 }
@@ -73,6 +75,16 @@ struct TensorInfo {
     data_offsets: (u64, u64),
     #[serde(skip)]
     read: AtomicBool,
+    #[serde(skip)]
+    gguf: bool,
+}
+
+/// The Qwen4 adapter leaves large packed tensors in model.gguf. Their byte
+/// ranges are absolute (not relative to the safetensors payload).
+#[derive(Deserialize)]
+struct GgufIndex {
+    file_bytes: u64,
+    tensors: HashMap<String, TensorInfo>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -85,6 +97,7 @@ pub struct ParameterLoader<'a, B: Backend> {
     #[cfg(not(target_arch = "wasm32"))]
     path: PathBuf,
     file: File,
+    gguf: Option<File>,
     context: &'a B::Context,
     header: Header,
     data_offset: u64,
@@ -102,11 +115,42 @@ impl<'a, B: Backend> ParameterLoader<'a, B> {
         let header_size = u64::from_le_bytes(header_size);
         let mut header = vec![0; header_size as usize];
         file.read_exact_at(&mut header, 8).await?;
-        let header: Header = serde_json::from_slice(&header)?;
+        let mut header: Header = serde_json::from_slice(&header)?;
+        let gguf = if let Some(index) = header.metadata.remove("uzu.gguf.v1") {
+            let index: GgufIndex = serde_json::from_str(&index)?;
+            let path = path.with_file_name("model.gguf");
+            #[cfg(not(target_arch = "wasm32"))]
+            if std::fs::metadata(&path)?.len() != index.file_bytes {
+                return Err(ParameterLoaderError::InvalidGguf("file length differs from the adapter".into()));
+            }
+            let file = File::open(&path).await?;
+            let mut magic = [0; 8];
+            file.read_exact_at(&mut magic, 0).await?;
+            if &magic != b"GGUF\x03\0\0\0" {
+                return Err(ParameterLoaderError::InvalidGguf("expected GGUF v3".into()));
+            }
+            for (key, mut tensor) in index.tensors {
+                let (start, end) = tensor.data_offsets;
+                if tensor.dtype != DataType::U8
+                    || start < 24
+                    || start >= end
+                    || end > index.file_bytes
+                    || header.tensors.contains_key(&key)
+                {
+                    return Err(ParameterLoaderError::InvalidGguf(key));
+                }
+                tensor.gguf = true;
+                header.tensors.insert(key, tensor);
+            }
+            Some(file)
+        } else {
+            None
+        };
         Ok(Self {
             #[cfg(not(target_arch = "wasm32"))]
             path,
             file,
+            gguf,
             context,
             header,
             data_offset: 8 + header_size,
@@ -143,6 +187,25 @@ pub struct ParameterTree<'a, B: Backend> {
 }
 
 impl<B: Backend> ParameterTree<'_, B> {
+    pub(crate) fn is_gguf(
+        &self,
+        name: &str,
+    ) -> bool {
+        self.loader.gguf.is_some()
+            && self.loader.header.tensors.get(&format!("{}{name}", self.prefix)).is_some_and(|t| t.gguf)
+    }
+
+    fn source(
+        &self,
+        tensor: &TensorInfo,
+    ) -> (&File, u64) {
+        if tensor.gguf {
+            (self.loader.gguf.as_ref().expect("indexed GGUF file"), 0)
+        } else {
+            (&self.loader.file, self.loader.data_offset)
+        }
+    }
+
     pub fn subtree(
         &self,
         name: &str,
@@ -224,7 +287,8 @@ impl<B: Backend> ParameterTree<'_, B> {
             .context
             .create_buffer_cpu_gpu((end - start) as usize)
             .map_err(ParameterLoaderError::BackendError)?;
-        self.loader.file.read_exact_at(buffer.as_slice_mut::<u8>(), self.loader.data_offset + start).await?;
+        let (file, offset) = self.source(tensor);
+        file.read_exact_at(buffer.as_slice_mut::<u8>(), offset + start).await?;
         tensor.read.store(true, Ordering::Relaxed);
         buffer.handoff().map_err(ParameterLoaderError::BackendError)
     }
@@ -238,7 +302,8 @@ impl<B: Backend> ParameterTree<'_, B> {
         let (start, end) = tensor.data_offsets;
         let size = (end - start) as usize;
         let mut data = vec![T::zeroed(); size / size_of::<T>()];
-        self.loader.file.read_exact_at(bytemuck::cast_slice_mut(&mut data), self.loader.data_offset + start).await?;
+        let (file, offset) = self.source(tensor);
+        file.read_exact_at(bytemuck::cast_slice_mut(&mut data), offset + start).await?;
         tensor.read.store(true, Ordering::Relaxed);
         Ok(data.into_boxed_slice())
     }
@@ -256,9 +321,14 @@ impl<B: Backend> ParameterTree<'_, B> {
         let tensor = self.tensor(name, shape, dtype)?;
         let (start, end) = tensor.data_offsets;
         tensor.read.store(true, Ordering::Relaxed);
+        let (_, offset) = self.source(tensor);
         Ok(TensorRegion {
-            path: self.loader.path.clone(),
-            range: (self.loader.data_offset + start..self.loader.data_offset + end).into(),
+            path: if tensor.gguf {
+                self.loader.path.with_file_name("model.gguf")
+            } else {
+                self.loader.path.clone()
+            },
+            range: (offset + start..offset + end).into(),
         })
     }
 }

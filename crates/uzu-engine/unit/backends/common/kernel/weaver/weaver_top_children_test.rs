@@ -59,6 +59,16 @@ fn run_top_children_scaled<B: Backend>(
     node_valid: &[u32; ROWS],
     tree_values: &[u32; TreeIdx::COUNT * TREE_SLOT_COUNT],
 ) -> Vec<u32> {
+    run_with_net::<B>(noise_scale, prune_noise_scale, node_valid, tree_values, None)
+}
+
+fn run_with_net<B: Backend>(
+    noise_scale: f32,
+    prune_noise_scale: Option<f32>,
+    node_valid: &[u32; ROWS],
+    tree_values: &[u32; TreeIdx::COUNT * TREE_SLOT_COUNT],
+    net: Option<&[f32; 56]>,
+) -> Vec<u32> {
     let (residual, candidate_logits, ids) = inputs();
     let context = create_context::<B>();
     let residual = create_buffer_with_data::<B, bf16>(&context, &residual);
@@ -76,8 +86,15 @@ fn run_top_children_scaled<B: Backend>(
     let mut tree = create_buffer_with_data::<B, u32>(&context, tree_values);
     let mut valid = create_buffer_with_data::<B, u32>(&context, node_valid);
     let mut frontier = create_buffer_with_data::<B, u32>(&context, &vec![42; FrontierIdx::COUNT * FRONTIER_CAPACITY]);
-    let kernel =
-        <B::Kernels as Kernels>::WeaverSelectKernel::new(&context, 256, Children, prune_noise_scale.is_some()).unwrap();
+    let params = net.map(|w| create_buffer_with_data::<B, f32>(&context, w));
+    let kernel = <B::Kernels as Kernels>::WeaverSelectKernel::new(
+        &context,
+        256,
+        Children,
+        prune_noise_scale.is_some(),
+        net.is_some(),
+    )
+    .unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         Some(&residual),
@@ -107,10 +124,31 @@ fn run_top_children_scaled<B: Backend>(
         0,
         noise_scale,
         prune_noise_scale,
+        params.as_ref(),
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();
     buffer_to_vec(&*context, &frontier)
+}
+
+#[uzu_test]
+fn weaver_candidate_net_changes_selection_and_normalizes_on_device() {
+    let mut w = [0.0f32; 56];
+    w[..7].copy_from_slice(&[0.1, 0.25, 1.0, 0.1, 0.2, 0.1, -0.67]);
+    let tree = [0; TreeIdx::COUNT * TREE_SLOT_COUNT];
+    let valid = [1, 0, 1];
+    let control = run_top_children::<Cpu>(None, &valid, &tree);
+    let expected = run_with_net::<Cpu>(1.0, None, &valid, &tree, Some(&w));
+    let tokens = FrontierIdx::TokenId as usize * FRONTIER_CAPACITY;
+    let edges = FrontierIdx::EdgeLogprobBits as usize * FRONTIER_CAPACITY;
+    assert_ne!(control[tokens..tokens + FRONTIER_CAPACITY], expected[tokens..tokens + FRONTIER_CAPACITY]);
+    for_each_non_cpu_backend!(|B| {
+        let actual = run_with_net::<B>(1.0, None, &valid, &tree, Some(&w));
+        for i in 0..FRONTIER_CAPACITY {
+            assert_eq!(actual[tokens + i], expected[tokens + i]);
+            assert!((f32::from_bits(actual[edges + i]) - f32::from_bits(expected[edges + i])).abs() < 1e-4);
+        }
+    });
 }
 
 fn top_children<B: Backend>(prune_noise_scale: Option<f32>) -> (Vec<u32>, Vec<f32>, Option<Vec<f32>>) {

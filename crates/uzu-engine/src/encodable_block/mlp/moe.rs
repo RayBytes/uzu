@@ -200,6 +200,9 @@ impl<B: Backend> ExpertProjection<B> {
                 )
             },
             MoeExpertFormat::MiraiS => unreachable!("trellis experts load through load_trellis_projection"),
+            MoeExpertFormat::GgufQ5K | MoeExpertFormat::GgufQ6K | MoeExpertFormat::GgufQ8 => {
+                unreachable!("GGUF projections load together")
+            },
             MoeExpertFormat::Nvfp4 => (
                 tree.read_buffer("weights", &[experts, rows, cols / 2], DataType::U8).await?,
                 tree.read_buffer("scales", &[experts, rows, cols / 16], DataType::F8E4M3).await?,
@@ -294,6 +297,57 @@ struct CommonExpertSigns {
     codebooks: [Option<TrellisCodebook>; 2],
 }
 
+/// GGML blocks contain their own scales. The up-projection scales binding
+/// therefore carries the separate gate plane without concatenating 15 GiB.
+async fn load_gguf_experts<B: Backend>(
+    tree: &ParameterTree<'_, B>,
+    experts: u32,
+    model: u32,
+    hidden: u32,
+    context: &B::Context,
+    shared: bool,
+) -> Result<ExpertBuffers<B>, MoeMlpNewError<B>> {
+    use MoeExpertFormat::{GgufQ5K, GgufQ6K, GgufQ8};
+    if B::NAME != "metal"
+        || model != 2048
+        || hidden != 512
+        || experts
+            != (if shared {
+                1
+            } else {
+                256
+            })
+    {
+        return Err(
+            WeightMatrixError::UnsupportedConfiguration("GGUF experts require Qwen4 35B on Metal".into()).into()
+        );
+    }
+    let (format, up_key, gate_key, down_key, up_bytes, down_bytes) = if shared {
+        (GgufQ8, "up_Q8_0", "gate_Q8_0", "down_Q8_0", 64 * 34, 16 * 34)
+    } else if tree.is_gguf("down_Q6_K") {
+        (GgufQ6K, "up_Q5_K", "gate_Q5_K", "down_Q6_K", 8 * 176, 2 * 210)
+    } else {
+        (GgufQ5K, "up_Q5_K", "gate_Q5_K", "down_Q5_K", 8 * 176, 2 * 176)
+    };
+    let up_shape = [experts, hidden, up_bytes];
+    let down_shape = [experts, model, down_bytes];
+    Ok(ExpertBuffers {
+        format,
+        up: ExpertProjection {
+            weights: tree.read_buffer(up_key, &up_shape, DataType::U8).await?,
+            scales: tree.read_buffer(gate_key, &up_shape, DataType::U8).await?,
+            zero_points: None,
+            global_scales: None,
+        },
+        down: ExpertProjection {
+            weights: tree.read_buffer(down_key, &down_shape, DataType::U8).await?,
+            scales: upload_i32_slice::<B>(context, &[0])?,
+            zero_points: None,
+            global_scales: None,
+        },
+    })
+}
+
 async fn load_experts<B: Backend>(
     tree: &ParameterTree<'_, B>,
     num_experts: u32,
@@ -303,6 +357,17 @@ async fn load_experts<B: Backend>(
     context: &B::Context,
     name: &str,
 ) -> Result<ExpertBuffers<B>, MoeMlpNewError<B>> {
+    if tree.is_gguf("up_Q5_K") || tree.is_gguf("up_Q8_0") {
+        return load_gguf_experts(
+            tree,
+            num_experts,
+            model_dimension,
+            hidden_dimension,
+            context,
+            name == "shared_experts",
+        )
+        .await;
+    }
     let up = tree.subtree("up_projection").subtree("weights");
     let down = tree.subtree("down_projection").subtree("weights");
     if trellis_experts_spec(&up.metadata::<AnyWeightMatrixSpec>("spec")?).is_some() {
@@ -476,7 +541,9 @@ impl<B: Backend> MoeMlp<B> {
             None
         };
 
-        if shared.as_ref().is_some_and(|s| s.format != routed.format) {
+        if shared.as_ref().is_some_and(|s| {
+            s.format != routed.format && !(routed.format.is_gguf() && s.format == MoeExpertFormat::GgufQ8)
+        }) {
             return Err(
                 WeightMatrixError::UnsupportedConfiguration("Routed and shared expert formats differ".into()).into()
             );
@@ -498,8 +565,8 @@ impl<B: Backend> MoeMlp<B> {
         };
 
         let gate_weights = if has_shared_gate {
-            // With trellis experts, router and gate read the unrotated input.
-            let signs = if routed.format == MoeExpertFormat::MiraiS {
+            // With trellis and GGUF experts, router and gate read the unrotated input.
+            let signs = if routed.format == MoeExpertFormat::MiraiS || routed.format.is_gguf() {
                 None
             } else {
                 Some(input_signs.ok_or_else(|| {
@@ -565,6 +632,7 @@ impl<B: Backend> MoeMlp<B> {
             .prepare_weights(
                 &mut router_weights,
                 &mut routed.up.weights,
+                &mut routed.up.scales,
                 &mut routed.down.weights,
                 shared_up,
                 shared_down,
@@ -599,6 +667,7 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
         &self,
         input: B::ScratchBuffer,
         batch_dim: u32,
+        trie: Option<&B::GlobalGpuBuffer>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<B::ScratchBuffer, MlpEncodeError<B>> {
         let mut output = command_buffer
@@ -606,7 +675,7 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
             .map_err(MlpEncodeError::Backend)?;
 
         self.kernel
-            .encode(
+            .encode_with_trie(
                 &input,
                 MoeWeights {
                     router_weights: &self.router_weights,
@@ -637,6 +706,7 @@ impl<B: Backend> Mlp<B> for MoeMlp<B> {
                 },
                 &mut output,
                 batch_dim,
+                trie,
                 command_buffer,
             )
             .map_err(MlpEncodeError::Backend)?;

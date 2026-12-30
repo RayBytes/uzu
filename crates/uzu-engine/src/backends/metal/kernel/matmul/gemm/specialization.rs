@@ -1,4 +1,4 @@
-use super::{GemmEngine, GemmPlan, error::GemmSpecializationError};
+use super::{GemmEngine, GemmPlan, error::GemmSpecializationError, policy};
 use crate::{
     backends::{
         common::{
@@ -15,6 +15,8 @@ pub(super) struct GemmSpecialization {
     pub(super) weights_data_type: DataType,
     pub(super) tiling: GemmTiling,
     pub(super) use_mxu: bool,
+    pub(super) stage_rht: bool,
+    pub(super) stream_weights: bool,
     pub(super) output_transform: GemmDTransform,
     pub(super) alignment: GemmAlignment,
     pub(super) transpose_b: bool,
@@ -40,10 +42,18 @@ impl GemmSpecialization {
         a_group_size: Option<u32>,
         row_scaled_weights: bool,
     ) -> Result<Self, GemmSpecializationError> {
+        let use_mxu = plan.engine == GemmEngine::Mxu;
         let specialization = Self {
             weights_data_type,
             tiling: plan.tiling,
-            use_mxu: plan.engine == GemmEngine::Mxu,
+            use_mxu,
+            stage_rht: policy::stage_rht(plan, shape, output_transform),
+            // A single M tile reads each packet once. Preserve L2 for data shared across dispatches.
+            stream_weights: crate::backends::metal::kernel::spine_verifier()
+                && shape.m <= 16
+                && gemm_b_layout == GemmBLayout::MxuTiled
+                && ((shape.b_bits == Some(8) && plan.tiling == GemmTiling::Tile16x32x256_Simdgroups1x1x4)
+                    || shape.b_bits == Some(4)),
             output_transform,
             alignment,
             transpose_b: shape.b_transpose,

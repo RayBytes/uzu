@@ -676,7 +676,7 @@ pub fn encode_accesses_call(arguments: &[ArgumentEmission]) -> TokenStream {
         quote! {}
     } else {
         quote! {
-            command_buffer.access(&[#(#access_expressions),*].into_iter().flatten().collect::<Vec<_>>());
+            command_buffer.access(&[#(#access_expressions),*]);
         }
     }
 }

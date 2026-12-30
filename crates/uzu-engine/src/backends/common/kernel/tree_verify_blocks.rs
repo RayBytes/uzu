@@ -3,7 +3,7 @@ use crate::{
         Backend, CommandBuffer, CommandBufferEncoding, Kernels,
         kernel::{
             TreeVerifyKernel,
-            delta_net_tree_verify::{DeltaNetTreeVerify, GDN_MAX_TREE_SIZE},
+            delta_net_tree_verify::{DeltaNetTreeVerify, GDN_MAX_TREE_SIZE, tree_capacity},
         },
     },
     encodable_block::mixer::delta_net::tree_verify::{TreeVerifyEncodeArguments, TreeVerifyNewArguments},
@@ -13,6 +13,7 @@ pub struct TreeVerifyBlocks<B: Backend> {
     arguments: TreeVerifyNewArguments,
     up_to_8: <B::Kernels as Kernels>::TreeVerifyKernel,
     up_to_16: <B::Kernels as Kernels>::TreeVerifyKernel,
+    up_to_32: Option<<B::Kernels as Kernels>::TreeVerifyKernel>,
 }
 
 impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> DeltaNetTreeVerify
@@ -46,6 +47,7 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
             arguments: *arguments,
             up_to_8: new_kernel(8)?,
             up_to_16: new_kernel(GDN_MAX_TREE_SIZE)?,
+            up_to_32: (tree_capacity::<B>() == 32).then(|| new_kernel(32)).transpose()?,
         })
     }
 
@@ -56,8 +58,10 @@ impl<B: Backend<Kernels: Kernels<DeltaNetTreeVerify = TreeVerifyBlocks<B>>>> Del
     ) -> Result<B::ScratchBuffer, B::Error> {
         let kernel = if arguments.tree_size <= 8 {
             &self.up_to_8
-        } else {
+        } else if arguments.tree_size <= 16 {
             &self.up_to_16
+        } else {
+            self.up_to_32.as_ref().expect("wide tree unsupported on this backend")
         };
         let mut output = command_buffer.allocate_scratch_for_shape(
             &[arguments.tree_size, self.arguments.num_v_heads, self.arguments.head_v_dim],

@@ -29,6 +29,8 @@ void weaver_children(
   float noise_scale,
   float prune_noise_scale,
   bool has_prune_noise,
+  Ptr<uint, Access.Read> candidate_weights,
+  bool has_candidate_net,
 ) {
   let tree_slot = node_metadata[uint(MetadataIdx.TreeSlot) * rows + row];
   let frontier_base = tree_slot * expand_width;
@@ -66,7 +68,32 @@ void weaver_children(
       local_sum += exp(logits[cache] - maximum);
     }
   }
-  let log_sum = log(workgroup_reduce<Sum<float>, TOP_CHILDREN_THREADS>(local_sum)) + maximum;
+  float log_sum = log(workgroup_reduce<Sum<float>, TOP_CHILDREN_THREADS>(local_sum)) + maximum;
+  if (has_candidate_net) {
+    let first = asfloat(from_pool ? candidate_pool_logits[base] : node_candidate_logits[base]);
+    for (uint cache = 0; cache < 2; cache++) {
+      let index = lid + cache * TOP_CHILDREN_THREADS;
+      if (index >= candidates) { continue; }
+      let pool = asfloat(from_pool ? candidate_pool_logits[base + index] : node_candidate_logits[base + index]);
+      let sample_slot = sampling_index(entries[cache].y, vocab_size);
+      let word = sampling_words(key, sample_slot.x)[sample_slot.y];
+      let noise = sampling_noise(sampling_uniform(word));
+      float score = logits[cache] + noise_scale * noise;
+      for (uint j = 0; j < 56; j += 7) {
+        let value = asfloat(candidate_weights[j]) * (logits[cache] - maximum)
+                  + asfloat(candidate_weights[j+1]) * (pool - first)
+                  + asfloat(candidate_weights[j+2]) * noise
+                  + asfloat(candidate_weights[j+3]) * (log_sum - maximum)
+                  + asfloat(candidate_weights[j+4]) * float(depth) + asfloat(candidate_weights[j+5]);
+        score += asfloat(candidate_weights[j+6]) * max(value, 0.0);
+      }
+      logits[cache] = score;
+      entries[cache].x = float_order_key(asuint(score));
+    }
+    let peak = workgroup_reduce<Max<float>, TOP_CHILDREN_THREADS>(max(logits[0], logits[1]));
+    let total = exp(logits[0] - peak) + exp(logits[1] - peak);
+    log_sum = log(workgroup_reduce<Sum<float>, TOP_CHILDREN_THREADS>(total)) + peak;
+  }
   float prune_log_sum = 0.0;
   if (has_prune_noise) {
     let prune_maximum =
@@ -234,11 +261,13 @@ func WeaverSelect(
   uint candidate_depth_count,
   float noise_scale,
   [[Optional("has_prune_noise")]] float prune_noise_scale,
+  [[Optional("has_candidate_net")]] Ptr<uint, Access.Read> candidate_weights,
   [[Groups("if mode == WeaverSelectionMode::Children { children_rows } else { 1 }")]] uint group,
   [[Threads("256")]] uint tid,
   [[Specialize]] uint BLOCK_THREADS,
   [[Specialize]] WeaverSelectionMode mode,
   [[Specialize]] bool has_prune_noise,
+  [[Specialize]] bool has_candidate_net,
 ) {
   static_assert(TOP_CHILDREN_THREADS == 256 && FRONTIER_SELECT_THREADS == 256, "both steps take the workgroup");
   static_assert(CANDIDATES_MAX == 2 * TOP_CHILDREN_THREADS, "two cached candidates must cover each row");
@@ -256,7 +285,8 @@ func WeaverSelect(
       weaver_children(residual_logits, depth_seeds, frontier, packed_tree, node_metadata, candidate_pool_ids,
                       candidate_pool_logits, node_candidate_ids, node_candidate_logits, children_from_pool != 0,
                       children_rows, row, invocation, candidates, expand_width, vocab_size, frontier_capacity,
-                      tree_slot_count, noise_scale, prune_noise_scale, has_prune_noise);
+                      tree_slot_count, noise_scale, prune_noise_scale, has_prune_noise, candidate_weights,
+                      has_candidate_net);
     }
   }
   if (mode == WeaverSelectionMode.Children) { return; }

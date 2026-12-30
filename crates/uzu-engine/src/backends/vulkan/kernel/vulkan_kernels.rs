@@ -25,6 +25,8 @@ impl Kernels for VulkanKernels {
     type LinearizeChainKernel = VkLinearizeChain;
     type LinearizeTreeKernel = VkLinearizeTree;
     type MatmulKernel = VkMatmulKernel;
+    type GatedResidualReadKernel = crate::backends::common::kernel::Unsupported<Vulkan>;
     type MoeKernel = VkMoeKernel;
     type RadixTopKSmall = VkRadixTopKSmall;
+    type DSpine2 = ();
 }

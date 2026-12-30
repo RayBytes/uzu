@@ -49,6 +49,7 @@ pub trait MoeKernel: Sized + Send + Sync {
         &self,
         _router: &mut <Self::Backend as Backend>::GlobalGpuBuffer,
         _routed_up: &mut <Self::Backend as Backend>::GlobalGpuBuffer,
+        _routed_up_scales: &mut <Self::Backend as Backend>::GlobalGpuBuffer,
         _routed_down: &mut <Self::Backend as Backend>::GlobalGpuBuffer,
         _shared_up: Option<&mut <Self::Backend as Backend>::GlobalGpuBuffer>,
         _shared_down: Option<&mut <Self::Backend as Backend>::GlobalGpuBuffer>,
@@ -65,4 +66,17 @@ pub trait MoeKernel: Sized + Send + Sync {
         batch_dim: u32,
         command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<(), <Self::Backend as Backend>::Error>;
+
+    /// Backends with grouped expert dispatch may omit routes for unreachable trie padding.
+    fn encode_with_trie(
+        &self,
+        input: &<Self::Backend as Backend>::ScratchBuffer,
+        weights: MoeWeights<'_, Self::Backend>,
+        output: &mut <Self::Backend as Backend>::ScratchBuffer,
+        batch_dim: u32,
+        _trie: Option<&<Self::Backend as Backend>::GlobalGpuBuffer>,
+        command_buffer: &mut <<Self::Backend as Backend>::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<(), <Self::Backend as Backend>::Error> {
+        self.encode(input, weights, output, batch_dim, command_buffer)
+    }
 }

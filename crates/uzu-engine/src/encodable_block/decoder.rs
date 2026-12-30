@@ -4,7 +4,7 @@ use derive_more::Debug;
 use thiserror::Error;
 
 use crate::{
-    backends::common::{Backend, BufferRef, CommandBuffer, kernel::delta_net_tree_verify::GDN_MAX_TREE_SIZE},
+    backends::common::{Backend, BufferRef, CommandBuffer, kernel::delta_net_tree_verify::tree_capacity},
     config::{decoder::DecoderConfig, token_mixer::AnyTokenMixerConfig},
     data_type::DataType,
     encodable_block::{
@@ -70,8 +70,9 @@ impl<B: Backend> Decoder<B> {
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
     ) -> Result<Self, DecoderError<B>> {
+        let max_tree = tree_capacity::<B>();
         if let Some(budget) = tree_budget
-            && budget > GDN_MAX_TREE_SIZE
+            && budget > max_tree
             && let Some(layer_index) = config
                 .transformer_config
                 .layer_configs
@@ -79,7 +80,7 @@ impl<B: Backend> Decoder<B> {
                 .position(|layer| matches!(layer.mixer.body_config, AnyTokenMixerConfig::DeltaNetConfig(_)))
         {
             let error = DeltaNetNewError::UnsupportedConfiguration(format!(
-                "selected tree budget of {budget} exceeds the GDN verifier limit of {GDN_MAX_TREE_SIZE} nodes"
+                "selected tree budget of {budget} exceeds the GDN verifier limit of {max_tree} nodes"
             ));
             let layer_error = TransformerLayerError::Mixer(MixerNewError::DeltaNet(error));
             return Err(TransformerNewError::Layer {
@@ -168,6 +169,10 @@ impl<B: Backend> Decoder<B> {
         self.transformer.prefill_cache_skips_trailing_layers()
     }
 
+    pub(crate) fn transformer_mut(&mut self) -> &mut Transformer<B> {
+        &mut self.transformer
+    }
+
     pub fn transformer(&self) -> &Transformer<B> {
         &self.transformer
     }
@@ -236,6 +241,27 @@ impl<B: Backend> Decoder<B> {
         })
     }
 
+    /// Resume a decoder pass up to an absolute schedule offset. Carry captures
+    /// and per-layer inputs through the split just like the pre-ngram prefix.
+    pub(crate) fn encode_until(
+        &self,
+        mut pass: DecoderPass<B>,
+        until: usize,
+        batch_dim: &BatchTopology<B>,
+        state: &mut TransformerState<B>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+    ) -> Result<DecoderPass<B>, DecoderError<B>> {
+        pass.transformer = self.transformer.encode_steps(
+            pass.transformer,
+            until,
+            pass.per_layer_inputs.as_ref(),
+            batch_dim,
+            Some(state),
+            command_buffer,
+        )?;
+        Ok(pass)
+    }
+
     pub fn finish(
         &self,
         pass: DecoderPass<B>,
@@ -278,6 +304,10 @@ impl<B: Backend> Decoder<B> {
 
     pub fn has_pre_ngram_steps(&self) -> bool {
         self.transformer.has_pre_ngram_steps()
+    }
+
+    pub(crate) fn supports_ngram_pipeline(&self) -> bool {
+        self.transformer.supports_ngram_pipeline()
     }
 
     pub fn start_ngram_read<'a>(

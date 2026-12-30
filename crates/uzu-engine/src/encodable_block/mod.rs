@@ -1,4 +1,5 @@
 pub mod batch_topology;
+mod candidate_weights;
 pub mod cell_grid;
 pub mod classifier;
 pub mod confidence_head;
@@ -16,8 +17,10 @@ pub mod mlp;
 pub mod normalization;
 pub mod per_layer_embedding;
 pub mod prediction_head;
+pub(crate) mod prefix;
 pub mod residual;
 pub mod sampling;
+mod signs;
 pub mod stream_op;
 pub mod transformer;
 pub mod transformer_layer;

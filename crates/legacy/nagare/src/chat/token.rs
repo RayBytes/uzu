@@ -48,6 +48,7 @@ pub struct Session {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     energy_recorder: EnergyRecorder,
     prefix_valid: bool,
+    replacing: bool,
     cached_image_ids: Vec<ImageHash>,
     image_extra_tokens: usize,
     // Declared last: the model files stay in place until everything reading them is gone.
@@ -124,13 +125,19 @@ impl Session {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             energy_recorder: EnergyRecorder::new(_measure_energy),
             prefix_valid: true,
+            replacing: false,
             cached_image_ids: Vec::new(),
             image_extra_tokens: 0,
             _checkpoint: checkpoint,
         })
     }
 
+    pub(super) fn mark_replacement(&mut self) {
+        self.replacing = true;
+    }
+
     pub async fn reset(&mut self) -> Result<(), ChatSessionError> {
+        self.replacing = false;
         self.prefix_valid = false;
         self.encoding.reset().map_err(ChatSessionError::backend)?;
         self.state_reset().await?;
@@ -261,16 +268,21 @@ impl Session {
         } else {
             Vec::new()
         };
-        let cached_images_match = image_hashes.starts_with(&self.cached_image_ids);
+        // On replacement, always render the complete incoming conversation.
+        // In particular, do not append to hidden reasoning from the old turn.
+        let replacing = std::mem::take(&mut self.replacing);
+        let can_append = !replacing && image_hashes.starts_with(&self.cached_image_ids);
 
         let pad = self.encoding.image_pad_token_id().map(u64::from);
 
         let all_images: Vec<&[u8]> = messages.iter().flat_map(get_msg_images).collect();
         let suffix_images = all_images.iter().copied().skip(self.cached_image_ids.len());
-        let cached = self.encoding.state().tokens.clone();
-        if cached_images_match
-            && let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)?
-        {
+        let cached = if can_append {
+            self.encoding.state().tokens.clone()
+        } else {
+            Vec::new()
+        };
+        if can_append && let Some(suffix) = self.encoding.try_append(messages).map_err(ChatSessionError::backend)? {
             self.input = Self::attach_images(pad, suffix_images, suffix.into_iter().map(u64::from).collect())?;
             self.cached_image_ids = image_hashes;
             return Ok(cached.len());
@@ -278,21 +290,28 @@ impl Session {
 
         let rendered_ids = self.build_tokens_input(messages)?;
         let cached_ids: Vec<_> = cached.iter().map(|token| u64::from(token.id)).collect();
-        if cached_images_match && rendered_ids.starts_with(&cached_ids) {
+        if can_append && rendered_ids.starts_with(&cached_ids) {
             self.input = Self::attach_images(pad, suffix_images, rendered_ids[cached_ids.len()..].to_vec())?;
             self.cached_image_ids = image_hashes;
             return Ok(cached_ids.len());
         }
 
+        if self.cached_image_ids.is_empty()
+            && all_images.is_empty()
+            && let Some(n) = self.instance.rewind_prefix(self.state.as_mut(), &rendered_ids)
+        {
+            self.input = Self::attach_images(pad, std::iter::empty(), rendered_ids[n..].to_vec())?;
+            return Ok(n);
+        }
         self.state_reset().await?;
-        if cached_images_match {
+        if can_append {
             let cached_text: String = cached.iter().map(|token| token.value.as_str()).collect();
             let rendered_text = self.encoding.state().text();
             tracing::warn!(
                 "Reprefill: {}",
                 describe_reprefill(&cached, &self.encoding.state().tokens, &cached_text, &rendered_text)
             );
-        } else {
+        } else if !replacing {
             tracing::warn!("Reprefill: an image in the cached prompt changed");
         }
 

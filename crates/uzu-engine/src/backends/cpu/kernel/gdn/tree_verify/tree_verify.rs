@@ -17,7 +17,7 @@ const HEAD_K_DIM: u32 = 128;
 
 #[kernel(TreeVerify)]
 #[variants(T, bf16)]
-#[variants(TOKENS, 8, 16)]
+#[variants(TOKENS, 8, 16, 32)]
 #[allow(unused_variables)]
 pub fn tree_verify<T: DataTypeRepr + Float, const TOKENS: u32>(
     in_proj: *const T,

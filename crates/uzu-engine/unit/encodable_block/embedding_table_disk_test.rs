@@ -14,6 +14,64 @@ const NUM_ROWS: u32 = 37;
 const ROW_DIM: u32 = 6;
 const ROW_SIZE: usize = ROW_DIM as usize * 2;
 
+#[cfg(backend = "metal")]
+#[uzu_test]
+fn gguf_q5_disk_offsets_and_high_bits() {
+    let dir = std::env::temp_dir().join(format!("uzu-q5-{}-{}", std::process::id(), rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("model.safetensors");
+    let mut gguf = vec![0u8; 32];
+    gguf[..8].copy_from_slice(b"GGUF\x03\0\0\0");
+    let mut expected = Vec::new();
+    for row in 0..3 {
+        let mut values = Vec::new();
+        for group in 0..4 {
+            let d = (row + 1) as f32 * 0.25;
+            gguf.extend(half::f16::from_f32(d).to_le_bytes());
+            let high = 0xa55a970bu32.rotate_left(group + row);
+            gguf.extend(high.to_le_bytes());
+            gguf.extend((0..16u8).map(|i| i | ((15 - i) << 4)));
+            for i in 0..32 {
+                let q = if i < 16 {
+                    i
+                } else {
+                    31 - i
+                };
+                let v = q as f32 + (high >> i & 1) as f32 * 16.0 - 16.0;
+                values.extend(bf16::from_f32(v * d).to_le_bytes());
+            }
+        }
+        expected.push(values);
+    }
+    let index = serde_json::json!({
+        "file_bytes": gguf.len(),
+        "tensors": {"records": {"dtype":"U8", "shape":[3, 88], "data_offsets":[32, gguf.len()]}}
+    });
+    let header = serde_json::to_vec(&serde_json::json!({"__metadata__":{"uzu.gguf.v1":index.to_string()}})).unwrap();
+    std::fs::write(&path, [(header.len() as u64).to_le_bytes().as_slice(), &header].concat()).unwrap();
+    let companion = dir.join("model.gguf");
+    std::fs::write(&companion, &gguf).unwrap();
+    let context = create_context::<Cpu>();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let loader = ParameterLoader::<Cpu>::new(&path, &context).await.unwrap();
+        assert!(loader.assert_all_tensors_read().is_err());
+        let table = EmbeddingTableDisk::load(3, 256, &loader.tree(), &mut SharedFiles::default()).await.unwrap();
+        loader.assert_all_tensors_read().unwrap();
+        for ids in [[2, 0, 2], [0, 1, 2]] {
+            let actual = start_lookup(&[(&table, ids)], None).finish().unwrap();
+            assert_eq!(actual[0], ids.map(|row| expected[row as usize].clone()).concat());
+        }
+        std::fs::write(&companion, &gguf[..gguf.len() - 1]).unwrap();
+        assert!(matches!(
+            ParameterLoader::<Cpu>::new(&path, &context).await,
+            Err(ParameterLoaderError::InvalidGguf(_))
+        ));
+    });
+    std::fs::remove_file(companion).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 /// Row `index` holds `index * 100 + column` so any misread is attributable.
 fn row(index: u32) -> Vec<u8> {
     (0..ROW_DIM).flat_map(|column| bf16::from_f32((index * 100 + column) as f32).to_le_bytes()).collect()
@@ -115,6 +173,22 @@ fn lookup_reuses_rows_read_ahead() {
     let ahead = start_lookup(&[(&table, [30, 4, 9])], None);
     let rows = start_lookup(&lookups, Some(ahead)).finish().expect("lookup");
     assert_eq!(rows, lookup(&lookups).expect("lookup"));
+}
+
+#[uzu_test]
+fn lookup_snapshots_cache_hits_across_collisions_and_read_ahead() {
+    let (table, path) = load_table("ngram-table-collision");
+    std::fs::remove_file(&path).expect("remove safetensors");
+    table.cache.lock().tags.truncate(2);
+    lookup(&[(&table, [1])]).unwrap();
+    let ahead = start_lookup(&[(&table, [1, 2])], None);
+    let pending = start_lookup(&[(&table, [1, 2, 3, 1])], Some(ahead));
+    assert_eq!(pending.unique_index.len(), 2);
+    lookup(&[(&table, [5])]).unwrap();
+    assert_eq!(pending.finish().unwrap()[0], [1, 2, 3, 1].into_iter().flat_map(row).collect::<Vec<_>>());
+    let cached = start_lookup(&[(&table, [2, 3])], None);
+    assert!(cached.reads.is_empty());
+    assert_eq!(cached.finish().unwrap()[0], [row(2), row(3)].concat());
 }
 
 #[uzu_test]

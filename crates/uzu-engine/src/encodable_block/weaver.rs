@@ -5,7 +5,8 @@ use thiserror::Error;
 
 use crate::{
     backends::common::{
-        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, Kernels,
+        Backend, Buffer, BufferMut, BufferRef, CommandBuffer, CommandBufferEncoding, Context, CpuBuffer,
+        GlobalBufferCpuGpu, GpuBuffer, Kernels,
         gpu_types::{
             hadamard_order::HADAMARD_TRANSFORM_BLOCK_SIZE,
             weaver::{
@@ -15,7 +16,7 @@ use crate::{
         },
         kernel::{
             ActivationTransform, AncestorAttentionKernel, AttentionArguments, AttentionInput, AttentionKernel,
-            WeaverSelectKernel, attention::KeyBlocks, radix_top_k_small::RadixTopKSmall,
+            MapTokenIdsKernel, WeaverSelectKernel, attention::KeyBlocks, radix_top_k_small::RadixTopKSmall,
         },
     },
     config::weaver::WeaverConfig,
@@ -46,6 +47,7 @@ pub struct WeaverTreeShape {
     /// argmax(l / T + G) = argmax(l + T G), so child selection, pruning and the confidence head see the noise as T G.
     pub noise_scale: f32,
     pub prune_noise_scale: Option<f32>,
+    pub candidate_scoring: bool,
 }
 
 impl WeaverTreeShape {
@@ -85,16 +87,16 @@ impl<B: Backend> WeaverCandidates<B> {
 }
 
 pub struct EncodedWeaverTree<B: Backend> {
-    packed_tree: B::GlobalGpuBuffer,
-    frontier: B::GlobalGpuBuffer,
+    packed_tree: B::ScratchBuffer,
+    frontier: B::ScratchBuffer,
 }
 
 impl<B: Backend> EncodedWeaverTree<B> {
-    pub fn packed_tree(&self) -> &B::GlobalGpuBuffer {
+    pub fn packed_tree(&self) -> &B::ScratchBuffer {
         &self.packed_tree
     }
 
-    pub fn frontier(&self) -> &B::GlobalGpuBuffer {
+    pub fn frontier(&self) -> &B::ScratchBuffer {
         &self.frontier
     }
 }
@@ -111,6 +113,8 @@ pub struct Weaver<B: Backend> {
     rope: RoPE<B>,
     top_k: <B::Kernels as Kernels>::RadixTopKSmall,
     top_children: <B::Kernels as Kernels>::WeaverSelectKernel,
+    candidate_net: Option<(<B::Kernels as Kernels>::WeaverSelectKernel, B::GlobalGpuBuffer)>,
+    candidate_only: bool,
     top_children_with_prune_noise: <B::Kernels as Kernels>::WeaverSelectKernel,
     frontier_select: <B::Kernels as Kernels>::WeaverSelectKernel,
     expand_select: <B::Kernels as Kernels>::WeaverSelectKernel,
@@ -118,6 +122,8 @@ pub struct Weaver<B: Backend> {
     target_model_dim: u32,
     max_depth: u32,
     candidate_pool_size: u32,
+    draft_rows: Option<u32>,
+    token_map: Option<(B::GlobalGpuBuffer, <B::Kernels as Kernels>::MapTokenIdsKernel)>,
     vocab_size: u32,
 }
 
@@ -144,6 +150,10 @@ pub enum WeaverNewError<B: Backend> {
     InvalidHeadConfig,
     #[error("candidate_pool_size must fit the vocabulary and be in 1..={max}, got {0}", max = CANDIDATES_MAX)]
     InvalidCandidatePoolSize(u32),
+    #[error("UZU_WEAVER_CANDIDATES: {0}")]
+    InvalidCandidateNet(#[source] std::io::Error),
+    #[error("Weaver shortlisting requires a permuted readout with enough rows for the candidate pool")]
+    InvalidDraftRows,
     #[error("rope head_dim {actual} does not match model_dim / num_heads = {expected}")]
     InvalidRopeHeadDim {
         expected: u32,
@@ -178,6 +188,8 @@ impl<B: Backend> Weaver<B> {
     pub async fn new(
         vocab_size: u32,
         config: &WeaverConfig,
+        draft_rows: Option<u32>,
+        physical_tokens: Option<&[u32]>,
         readout_input_hadamard_factors: Option<Arc<B::GlobalGpuBuffer>>,
         parameter_tree: &ParameterTree<'_, B>,
         context: &B::Context,
@@ -194,6 +206,22 @@ impl<B: Backend> Weaver<B> {
         {
             return Err(WeaverNewError::InvalidCandidatePoolSize(config.candidate_pool_size));
         }
+        let token_map = if let Some(rows) = draft_rows {
+            if rows < config.candidate_pool_size || rows > vocab_size {
+                return Err(WeaverNewError::InvalidDraftRows);
+            }
+            let tokens = physical_tokens.ok_or(WeaverNewError::InvalidDraftRows)?;
+            if tokens.len() != vocab_size as usize {
+                return Err(WeaverNewError::InvalidDraftRows);
+            }
+            let prefix = &tokens[..rows as usize];
+            let mut table = context.create_buffer_cpu_gpu(size_of_val(prefix)).map_err(WeaverNewError::Backend)?;
+            table.copyin(prefix);
+            let map = <B::Kernels as Kernels>::MapTokenIdsKernel::new(context).map_err(WeaverNewError::Backend)?;
+            Some((table.handoff().map_err(WeaverNewError::Backend)?, map))
+        } else {
+            None
+        };
         let head_dim = config.model_dim / config.num_heads;
         if *config.rope_config.head_dim() != head_dim {
             return Err(WeaverNewError::InvalidRopeHeadDim {
@@ -300,14 +328,25 @@ impl<B: Backend> Weaver<B> {
             .transpose()
             .map_err(WeaverNewError::Backend)?;
         let top_k = <B::Kernels as Kernels>::RadixTopKSmall::new(context).map_err(WeaverNewError::Backend)?;
-        let top_children = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Children, false)
+        let candidate_net = if let Some(params) = super::candidate_weights::load::<56>("UZU_WEAVER_CANDIDATES")
+            .map_err(WeaverNewError::InvalidCandidateNet)?
+        {
+            let mut weights = context.create_buffer_cpu_gpu(size_of_val(&params)).map_err(WeaverNewError::Backend)?;
+            weights.copyin(&params);
+            let kernel = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Children, false, true)
+                .map_err(WeaverNewError::Backend)?;
+            Some((kernel, weights.handoff().map_err(WeaverNewError::Backend)?))
+        } else {
+            None
+        };
+        let top_children = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Children, false, false)
             .map_err(WeaverNewError::Backend)?;
         let top_children_with_prune_noise =
-            <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Children, true)
+            <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Children, true, false)
                 .map_err(WeaverNewError::Backend)?;
-        let frontier_select = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Frontier, false)
+        let frontier_select = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 256, Frontier, false, false)
             .map_err(WeaverNewError::Backend)?;
-        let expand_select = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 1024, Fused, false)
+        let expand_select = <B::Kernels as Kernels>::WeaverSelectKernel::new(context, 1024, Fused, false, false)
             .map_err(WeaverNewError::Backend)?;
         Ok(Self {
             token_embedding_norm,
@@ -321,6 +360,8 @@ impl<B: Backend> Weaver<B> {
             rope: RoPE::new(&config.rope_config, context).map_err(WeaverNewError::Backend)?,
             top_k,
             top_children,
+            candidate_net,
+            candidate_only: std::env::var("UZU_CANDIDATE_ONLY").as_deref() == Ok("1"),
             top_children_with_prune_noise,
             frontier_select,
             expand_select,
@@ -328,6 +369,8 @@ impl<B: Backend> Weaver<B> {
             target_model_dim: config.target_model_dim,
             max_depth: config.max_depth,
             candidate_pool_size: config.candidate_pool_size,
+            draft_rows,
+            token_map,
             vocab_size,
         })
     }
@@ -417,7 +460,7 @@ impl<B: Backend> Weaver<B> {
         Ok(prefix_kv_layers)
     }
 
-    fn encode_step<'a, Ids: BufferRef<Backend = B>, Logits: BufferRef<Backend = B>>(
+    fn encode_step<'a, Logits: BufferRef<Backend = B>>(
         &self,
         target_embedding: &Embedding<B>,
         mut prefix_kv_layers: impl Iterator<Item = &'a KVCache<B>>,
@@ -430,10 +473,10 @@ impl<B: Backend> Weaver<B> {
         mut node_metadata: impl BufferMut<Backend = B>,
         mut node_ancestor_indices: impl BufferMut<Backend = B>,
         mut node_valid: impl BufferMut<Backend = B>,
-        mut node_candidate_ids: impl BufferMut<Backend = B, Buffer = Ids::Buffer>,
+        mut node_candidate_ids: &mut B::ScratchBuffer,
         mut node_candidate_logits: impl BufferMut<Backend = B, Buffer = Logits::Buffer>,
         depth_seeds_buffer: impl BufferRef<Backend = B>,
-        candidate_ids: Ids,
+        candidate_ids: &B::GlobalGpuBuffer,
         candidate_logits: Logits,
         shape: &WeaverTreeShape,
         batch_node_count: u32,
@@ -445,7 +488,9 @@ impl<B: Backend> Weaver<B> {
         let ancestor_stride = self.max_depth;
         let frontier_capacity = tree_slot_count * shape.expand_width;
 
-        let fuse_select = shape.expand_per_round <= 4 && shape.prune_noise_scale.is_none() && head.is_none();
+        let net = self.candidate_net.as_ref().filter(|_| shape.candidate_scoring);
+        let fuse_select =
+            shape.expand_per_round <= 4 && shape.prune_noise_scale.is_none() && head.is_none() && net.is_none();
         if batch_start_slot > 0 && !fuse_select {
             self.frontier_select.encode(
                 None::<&B::ScratchBuffer>,
@@ -475,16 +520,17 @@ impl<B: Backend> Weaver<B> {
                 shape.dflash_depth - 1,
                 shape.noise_scale,
                 None,
+                None::<&B::GlobalGpuBuffer>,
                 command_buffer,
             );
         }
         if let Some((head, step)) = head.as_mut() {
             head.encode_rows(step, node_metadata.as_ref(), node_valid.as_ref(), command_buffer);
         }
-        let batch_candidate_ids = if batch_start_slot == 0 {
-            candidate_ids.subrange(..)
+        let batch_candidate_ids: &dyn GpuBuffer<Backend = B> = if batch_start_slot == 0 {
+            candidate_ids
         } else {
-            node_candidate_ids.as_ref().subrange(..)
+            node_candidate_ids
         };
 
         // Node expansion: embed the batch's tokens, run every layer against
@@ -556,7 +602,9 @@ impl<B: Backend> Weaver<B> {
         )?;
         let next_batch_start = batch_start_slot + batch_node_count;
         let fuse_next = fuse_select && next_batch_start < tree_slot_count;
-        let select = if fuse_next {
+        let select = if let Some((kernel, _)) = net {
+            kernel
+        } else if fuse_next {
             &self.expand_select
         } else if shape.prune_noise_scale.is_some() {
             &self.top_children_with_prune_noise
@@ -595,6 +643,7 @@ impl<B: Backend> Weaver<B> {
             shape.dflash_depth - 1,
             shape.noise_scale,
             shape.prune_noise_scale,
+            net.map(|(_, weights)| weights),
             command_buffer,
         );
         if let Some((head, step)) = head {
@@ -606,6 +655,7 @@ impl<B: Backend> Weaver<B> {
                 packed_tree,
                 frontier,
                 batch_node_count,
+                next_batch_start >= tree_slot_count,
                 command_buffer,
             );
         }
@@ -619,8 +669,9 @@ impl<B: Backend> Weaver<B> {
         rows: u32,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<WeaverCandidates<B>, WeaverEncodeError<B>> {
+        let columns = self.draft_rows.unwrap_or(self.vocab_size);
         assert!(
-            logits.size() >= size_for_shape(&[rows, self.vocab_size], DATA_TYPE),
+            logits.size() >= size_for_shape(&[rows, columns], DATA_TYPE),
             "draft logits do not cover the lookahead rows"
         );
         let shape = [rows, self.candidate_pool_size];
@@ -636,12 +687,19 @@ impl<B: Backend> Weaver<B> {
                 &mut ids,
                 &mut candidate_logits,
                 rows,
-                self.vocab_size,
+                columns,
                 self.candidate_pool_size,
                 true,
                 command_buffer,
             )
             .map_err(WeaverEncodeError::Backend)?;
+        // The confidence head and sampler need logical token IDs, not packed weight offsets.
+        if let Some((table, map)) = &self.token_map {
+            let mut tokens =
+                command_buffer.context().create_buffer_gpu(ids.size()).map_err(WeaverEncodeError::Backend)?;
+            map.encode(&ids, table, &mut tokens, rows * self.candidate_pool_size, columns, command_buffer);
+            ids = tokens;
+        }
         Ok(WeaverCandidates {
             ids,
             logits: candidate_logits,
@@ -657,10 +715,17 @@ impl<B: Backend> Weaver<B> {
         candidates: &WeaverCandidates<B>,
         depth_seeds: &[u64],
         root_token: impl BufferRef<Backend = B>,
-        shape: WeaverTreeShape,
+        mut shape: WeaverTreeShape,
         confidence_head: Option<&ConfidenceHead<B>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<EncodedWeaverTree<B>, WeaverEncodeError<B>> {
+        shape.candidate_scoring &= self.candidate_net.is_some()
+            && confidence_head.is_some()
+            && self.candidate_pool_size == 512
+            && shape.expand_width == 4
+            && shape.noise_scale == 1.0
+            && shape.prune_noise_scale.is_none();
+        let confidence_head = confidence_head.filter(|_| !(shape.candidate_scoring && self.candidate_only));
         let (packed_tree, frontier) = {
             let command_buffer = &mut *command_buffer.debug_group("weaver tree");
 
@@ -753,8 +818,7 @@ impl<B: Backend> Weaver<B> {
             command_buffer.encode_copy(root.subrange(word_bytes..), node_valid.subrange_mut(..word_bytes));
 
             let mut node_candidate_ids = command_buffer
-                .context()
-                .create_buffer_gpu(size_for_shape(&[shape.expand_per_round, self.candidate_pool_size], DataType::U32))
+                .allocate_scratch_for_shape(&[shape.expand_per_round, self.candidate_pool_size], DataType::U32)
                 .map_err(WeaverEncodeError::Backend)?;
             let mut node_candidate_logits = command_buffer
                 .allocate_scratch_for_shape(&[shape.expand_per_round, self.candidate_pool_size], DataType::F32)
@@ -827,16 +891,11 @@ impl<B: Backend> Weaver<B> {
             (packed_tree, frontier)
         };
 
-        let mut packed_tree_readback =
-            command_buffer.context().create_buffer_gpu(packed_tree.size()).map_err(WeaverEncodeError::Backend)?;
-        command_buffer.encode_copy(&packed_tree, &mut packed_tree_readback);
-        let mut frontier_readback =
-            command_buffer.context().create_buffer_gpu(frontier.size()).map_err(WeaverEncodeError::Backend)?;
-        command_buffer.encode_copy(&frontier, &mut frontier_readback);
-
+        // Linearization consumes these in the same encoder. Keep both allocations
+        // alive through that dispatch instead of copying them to global buffers.
         Ok(EncodedWeaverTree {
-            packed_tree: packed_tree_readback,
-            frontier: frontier_readback,
+            packed_tree,
+            frontier,
         })
     }
 }

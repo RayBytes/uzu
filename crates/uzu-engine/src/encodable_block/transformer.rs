@@ -289,6 +289,7 @@ pub struct TransformerEncodeOutput<B: Backend> {
 /// See [`Transformer::begin`].
 pub struct TransformerPass<B: Backend> {
     stream: ResidualStream<B>,
+    terminal_features: Vec<B::ScratchBuffer>,
     hidden_features: Vec<B::ScratchBuffer>,
     output_range: Option<Range<u32>>,
     next_step: usize,
@@ -301,6 +302,28 @@ impl<B: Backend> TransformerPass<B> {
 }
 
 impl<B: Backend> TransformerState<B> {
+    #[cfg(backend = "metal")]
+    pub(crate) fn spine_mixer<T: 'static>(
+        &mut self,
+        index: usize,
+    ) -> &mut T {
+        (self.states[index].as_mut() as &mut dyn std::any::Any)
+            .downcast_mut::<T>()
+            .expect("DSpine2 requires the non-looping Qwen4 layer schedule")
+    }
+
+    pub(crate) fn copy_prefix(
+        &mut self,
+        copy: &mut crate::encodable_block::prefix::PrefixCopy<'_, B>,
+    ) -> bool {
+        if copy.restoring() {
+            self.context_length = copy.len();
+        }
+        self.context_length == copy.len()
+            && self.states.iter_mut().all(|state| copy.mixer(state.as_mut()))
+            && self.stream_ops.iter_mut().all(|ops| ops.copy_prefix(copy))
+    }
+
     pub fn context_length(&self) -> u32 {
         self.context_length
     }
@@ -345,6 +368,8 @@ impl<B: Backend> TransformerState<B> {
 
 #[derive(Debug, Error)]
 pub enum TransformerNewError<B: Backend> {
+    #[error("secondary draft needs stream-mean capture")]
+    InvalidSecondaryCapture,
     #[error("Backend error: {0}")]
     Backend(#[source] B::Error),
     #[error("Layer {layer_index} error: {source}")]
@@ -398,6 +423,7 @@ pub struct Transformer<B: Backend> {
     /// referenced by [`LayerId`]s.
     layers: Box<[TransformerLayer<B>]>,
     schedule: LayerSchedule,
+    terminal_schedule: Option<LayerSchedule>,
     capture_point: CapturePoint,
     output_norm: Option<Normalization<B>>,
     model_dim: u32,
@@ -502,11 +528,24 @@ impl<B: Backend> Transformer<B> {
         Ok(Self {
             layers: layers.into_boxed_slice(),
             schedule,
+            terminal_schedule: None,
             capture_point,
             output_norm,
             model_dim: transformer_config.model_dim,
             residual_head,
         })
+    }
+
+    pub(crate) fn add_terminal_schedule(
+        &mut self,
+        config: &TransformerConfig,
+        capture: HiddenFeatureCapture<'_>,
+    ) -> Result<(), TransformerNewError<B>> {
+        if !matches!(capture.reduction, TargetHiddenReduction::StreamMean) {
+            return Err(TransformerNewError::InvalidSecondaryCapture);
+        }
+        self.terminal_schedule = Some(LayerSchedule::new(config, Some(capture.layer_indices))?);
+        Ok(())
     }
 
     pub fn model_dim(&self) -> u32 {
@@ -590,6 +629,7 @@ impl<B: Backend> Transformer<B> {
         Ok(TransformerPass {
             stream,
             hidden_features: Vec::with_capacity(self.schedule.hidden_capture_count as usize),
+            terminal_features: Vec::new(),
             output_range,
             next_step: 0,
         })
@@ -601,6 +641,12 @@ impl<B: Backend> Transformer<B> {
 
     pub fn has_pre_ngram_steps(&self) -> bool {
         self.schedule.first_ngram_step.is_some_and(|step| step > 0)
+    }
+
+    pub(super) fn supports_ngram_pipeline(&self) -> bool {
+        // The split points are schedule offsets, not layer IDs. Only pipeline
+        // deep decoders with an early n-gram and a substantial remaining tail.
+        self.schedule.first_ngram_step == Some(1) && self.schedule.cache_steps.len() >= 32
     }
 
     /// Encodes layers that don't need [`Self::prepare_ngram_rows`].
@@ -616,7 +662,7 @@ impl<B: Backend> Transformer<B> {
         self.encode_steps(pass, until, per_layer_inputs, batch_dim, state, command_buffer)
     }
 
-    fn encode_steps(
+    pub(super) fn encode_steps(
         &self,
         pass: TransformerPass<B>,
         until: usize,
@@ -627,21 +673,27 @@ impl<B: Backend> Transformer<B> {
     ) -> Result<TransformerPass<B>, TransformerEncodeError<B>> {
         let TransformerPass {
             mut stream,
+            mut terminal_features,
             mut hidden_features,
             output_range,
             next_step,
         } = pass;
-        let readout_step_count = if self.schedule.has_readout_hiddens || output_range.is_some() {
-            self.schedule.readout_steps.len()
+        let schedule = &self.schedule;
+        let secondary = self.terminal_schedule.as_ref();
+        let readout_step_count = if schedule.has_readout_hiddens
+            || secondary.is_some_and(|s| s.has_readout_hiddens)
+            || output_range.is_some()
+        {
+            schedule.readout_steps.len()
         } else {
             0
         };
-        let until = usize::min(until, self.schedule.cache_steps.len() + readout_step_count);
+        let until = usize::min(until, schedule.cache_steps.len() + readout_step_count);
         assert!(until >= next_step, "transformer steps {until}..{next_step} were already encoded");
 
-        let cache_step_count = self.schedule.cache_steps.len();
+        let cache_step_count = schedule.cache_steps.len();
         for step_index in next_step..usize::min(until, cache_step_count) {
-            let step = &self.schedule.cache_steps[step_index];
+            let step = &schedule.cache_steps[step_index];
             let command_buffer =
                 &mut *command_buffer.debug_group(&format!("step {step_index} (layer {})", step.layer.0));
 
@@ -674,19 +726,26 @@ impl<B: Backend> Transformer<B> {
                 command_buffer,
             )?;
 
+            if secondary.is_some_and(|s| s.cache_steps[step_index].captures_hidden) {
+                terminal_features.push(
+                    self.residual_head
+                        .capture_hidden_feature(&mut stream, batch_dim.size(), command_buffer)
+                        .map_err(TransformerEncodeError::Backend)?,
+                );
+            }
             if captures_mixer_input {
                 hidden_features.push(mixer_input.expect("the mixer sublayer stores its captured input"));
             } else if step.captures_hidden {
                 let feature = self
                     .residual_head
-                    .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
+                    .capture_hidden_feature(&mut stream, batch_dim.size(), command_buffer)
                     .map_err(TransformerEncodeError::Backend)?;
                 hidden_features.push(feature);
             }
         }
 
         for readout_step_index in next_step.saturating_sub(cache_step_count)..until.saturating_sub(cache_step_count) {
-            let step = &self.schedule.readout_steps[readout_step_index];
+            let step = &schedule.readout_steps[readout_step_index];
             let command_buffer = &mut *command_buffer
                 .debug_group(&format!("readout step {readout_step_index} (layer {})", step.layer.0));
             let layer_state = state.as_deref_mut().map(|state| {
@@ -698,11 +757,18 @@ impl<B: Backend> Transformer<B> {
 
             let layer = &self.layers[step.layer.0 as usize];
             stream = layer.encode(stream, per_layer_inputs, batch_dim, layer_state, command_buffer)?;
+            if secondary.is_some_and(|s| s.readout_steps[readout_step_index].captures_hidden) {
+                terminal_features.push(
+                    self.residual_head
+                        .capture_hidden_feature(&mut stream, batch_dim.size(), command_buffer)
+                        .map_err(TransformerEncodeError::Backend)?,
+                );
+            }
 
             if step.captures_hidden {
                 let feature = self
                     .residual_head
-                    .capture_hidden_feature(&stream, batch_dim.size(), command_buffer)
+                    .capture_hidden_feature(&mut stream, batch_dim.size(), command_buffer)
                     .map_err(TransformerEncodeError::Backend)?;
                 hidden_features.push(feature);
             }
@@ -711,6 +777,7 @@ impl<B: Backend> Transformer<B> {
         Ok(TransformerPass {
             stream,
             hidden_features,
+            terminal_features,
             output_range,
             next_step: until,
         })
@@ -726,13 +793,19 @@ impl<B: Backend> Transformer<B> {
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<TransformerEncodeOutput<B>, TransformerEncodeError<B>> {
         let TransformerPass {
-            stream,
-            hidden_features,
+            mut stream,
+            mut hidden_features,
+            terminal_features,
             output_range,
             ..
         } = self.encode_steps(pass, usize::MAX, per_layer_inputs, batch_dim, state, command_buffer)?;
 
         debug_assert_eq!(hidden_features.len(), self.schedule.hidden_capture_count as usize);
+        // Keep layer order separate through split prefill. Both drafts consume only accepted rows.
+        if let Some(secondary) = self.terminal_schedule.as_ref() {
+            assert_eq!(secondary.hidden_capture_count as usize, terminal_features.len());
+            hidden_features.extend(terminal_features);
+        }
         let hidden_features = hidden_features.into_boxed_slice();
 
         let Some(output_range) = output_range else {
@@ -743,6 +816,7 @@ impl<B: Backend> Transformer<B> {
         };
 
         let output_row_count = output_range.end - output_range.start;
+        stream.materialize(command_buffer);
         let (hidden, row_offset) =
             match self.residual_head.readout(&stream, output_range.start, output_row_count, command_buffer)? {
                 Some(hidden) => (hidden, 0),

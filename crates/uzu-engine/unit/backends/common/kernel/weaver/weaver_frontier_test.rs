@@ -46,7 +46,8 @@ fn select<B: Backend>() -> Vec<u32> {
     let mut candidate_ids = create_buffer_with_data::<B, u32>(&context, &[0; 4 * 3]);
     let mut candidate_scores = create_buffer_with_data::<B, f32>(&context, &[0.0; 4 * 3]);
     let kernel =
-        <B::Kernels as Kernels>::WeaverSelectKernel::new(&context, 256, WeaverSelectionMode::Frontier, false).unwrap();
+        <B::Kernels as Kernels>::WeaverSelectKernel::new(&context, 256, WeaverSelectionMode::Frontier, false, false)
+            .unwrap();
     let mut command_buffer = context.create_command_buffer(None, None).unwrap();
     kernel.encode(
         None::<&B::ScratchBuffer>,
@@ -76,6 +77,7 @@ fn select<B: Backend>() -> Vec<u32> {
         4,
         1.0,
         None,
+        None::<&B::GlobalGpuBuffer>,
         &mut command_buffer,
     );
     block_on(command_buffer.end_encoding().submit().wait_until_completed()).unwrap();

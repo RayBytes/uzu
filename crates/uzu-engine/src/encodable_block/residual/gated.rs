@@ -1,3 +1,5 @@
+mod read;
+
 use std::sync::Arc;
 
 use super::{ResidualEncodeError, ResidualNewError, ResidualStream, SublayerInput, capture_copy, encode_pre_norm};
@@ -6,7 +8,8 @@ use crate::{
         Backend, Buffer, BufferRef, CommandBuffer, CommandBufferEncoding, Kernels,
         kernel::{
             GatedResidualExpandKernel, GatedResidualLowRankActivationKernel, GatedResidualMixKernel,
-            GatedResidualUpdateKernel, PoolingMeanKernel, matmul::MatmulA,
+            GatedResidualUpdateKernel, GatedResidualWriteKernel, PoolingMeanKernel, matmul::MatmulA,
+            gated_residual::{GatedResidualPendingWrite, GatedResidualReadKernel},
         },
     },
     config::residual::gated::GatedResidualConfig,
@@ -21,6 +24,100 @@ use crate::{
     safetensors::ParameterTree,
     utils::maybe_owned::MaybeOwned,
 };
+
+pub struct PendingGatedWrite<B: Backend> {
+    gates: B::ScratchBuffer,
+    update: B::ScratchBuffer,
+    rows: u32,
+    write: Arc<<B::Kernels as Kernels>::GatedResidualWriteKernel>,
+}
+
+impl<B: Backend> PendingGatedWrite<B> {
+    pub(super) fn flush(self, stream: &mut B::ScratchBuffer, cb: &mut <B::CommandBuffer as CommandBuffer>::Encoding) {
+        self.write.encode(stream, &self.gates, &self.update, self.rows, cb);
+    }
+}
+
+pub struct FusedGatedConnection<B: Backend> {
+    read: read::GatedResidualRead<B>,
+    write: Arc<<B::Kernels as Kernels>::GatedResidualWriteKernel>,
+    defer: bool,
+}
+
+impl<B: Backend> FusedGatedConnection<B> {
+    pub(super) fn enabled(model_dim: u32, data_type: DataType, config: &GatedResidualConfig) -> bool {
+        <B::Kernels as Kernels>::GatedResidualReadKernel::AVAILABLE
+            && data_type == DataType::BF16
+            && (model_dim, config.stream_count, config.low_rank_dim) == (2048, 4, 256)
+            && matches!(std::env::var("UZU_FUSED_GATED").as_deref(), Ok("1" | "eager"))
+    }
+
+    pub(super) async fn new(
+        model_dim: u32,
+        config: &GatedResidualConfig,
+        input_rht: Option<InputRhtParameters<B>>,
+        parameter_tree: &ParameterTree<'_, B>,
+        context: &B::Context,
+    ) -> Result<Self, ResidualNewError<B>> {
+        let read = read::GatedResidualRead::new(
+            model_dim,
+            config,
+            input_rht,
+            &parameter_tree.subtree("reader"),
+            Some(&parameter_tree.subtree("injection")),
+            context,
+        ).await?;
+        let write = <B::Kernels as Kernels>::GatedResidualWriteKernel::new(context, model_dim, config.stream_count)
+            .map_err(ResidualNewError::Backend)?;
+        Ok(Self {
+            read,
+            write: Arc::new(write),
+            defer: std::env::var("UZU_FUSED_GATED").as_deref() != Ok("eager"),
+        })
+    }
+
+    pub(super) fn encode<E: From<ResidualEncodeError<B>>>(
+        &self,
+        stream: ResidualStream<B>,
+        row_count: u32,
+        pre_norm: Option<&Normalization<B>>,
+        input_capture: Option<&mut Option<B::ScratchBuffer>>,
+        command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
+        body: impl FnOnce(SublayerInput<B>, &mut <B::CommandBuffer as CommandBuffer>::Encoding) -> Result<B::ScratchBuffer, E>,
+    ) -> Result<ResidualStream<B>, E> {
+        let (mut stream, pending) = match stream {
+            ResidualStream::Single(buf) => (buf, None),
+            ResidualStream::Gated { stream, pending } => (stream, pending),
+            _ => unreachable!("gated connection with a block attention stream"),
+        };
+        let previous = pending.as_ref().map(|p| GatedResidualPendingWrite {
+            write_gates: &p.gates,
+            update: &p.update,
+        });
+        let (mixed, logits) = self.read.encode(&mut stream, previous, row_count, command_buffer)?;
+        drop(pending);
+        // Inco captures pre-norm mixer inputs; Weaver consumes post-update means.
+        if let Some(slot) = input_capture {
+            if self.read.rotates_output() {
+                return Err(ResidualEncodeError::UnsupportedInputCapture("A gated residual with a rotated mix").into());
+            }
+            *slot = Some(capture_copy(&mixed, command_buffer)?);
+        }
+        let input = encode_pre_norm(pre_norm, MaybeOwned::Owned(mixed), row_count, command_buffer)?;
+        let update = body(SublayerInput::Single(input), command_buffer)?;
+        let write = PendingGatedWrite {
+            gates: logits.expect("connection includes injection weights"),
+            update,
+            rows: row_count,
+            write: self.write.clone(),
+        };
+        if !self.defer {
+            write.flush(&mut stream, command_buffer);
+            return Ok(ResidualStream::Single(stream));
+        }
+        Ok(ResidualStream::Gated { stream, pending: Some(write) })
+    }
+}
 
 struct GatedStreamReader<B: Backend> {
     model_dim: u32,

@@ -156,12 +156,13 @@ impl<B: Backend> StreamOp<B> {
 
     pub fn encode(
         &self,
-        stream: ResidualStream<B>,
+        mut stream: ResidualStream<B>,
         batch_dim: &BatchTopology<B>,
         per_layer_inputs: Option<impl BufferRef<Backend = B>>,
         state: Option<&mut StreamOpState<B>>,
         command_buffer: &mut <B::CommandBuffer as CommandBuffer>::Encoding,
     ) -> Result<ResidualStream<B>, StreamOpEncodeError<B>> {
+        stream.materialize(command_buffer);
         let row_count = batch_dim.size();
         let out = match self {
             Self::NGramInjection(op) => {

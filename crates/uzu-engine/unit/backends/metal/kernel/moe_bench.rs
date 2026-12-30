@@ -217,16 +217,27 @@ fn rand_signs(
 #[uzu_bench(measurement = FlopsAndBytes)]
 fn bench_moe(c: &mut Criterion<FlopsAndBytes>) {
     for shape in [&QWEN4_M_SHAPE, &QWEN4_S_T4_SHAPE, &QWEN4_S_T7_SHAPE, &INKLING_SHAPE, &QWEN38_FLASH_NEXT_SHAPE] {
-        bench_moe_shape(c, shape);
+        bench_moe_shape(c, shape, false);
     }
+}
+
+#[uzu_engine_macros::uzu_test]
+#[ignore]
+fn measure_qwen_verifier() {
+    let mut c = Criterion::default().with_measurement(FlopsAndBytes);
+    bench_moe_shape(&mut c, &QWEN4_M_SHAPE, true);
 }
 
 fn bench_moe_shape(
     c: &mut Criterion<FlopsAndBytes>,
     shape: &MoeShape,
+    quick_verifier: bool,
 ) {
     let trellis_bits = shape.trellis_bits;
     let context = shared_metal_context();
+    if quick_verifier {
+        eprintln!("MXU {} narrow {}", context.supports_mxu, context.supports_mxu_narrow_tile_sizes);
+    }
     let model_dim = shape.model_dim as usize;
     let hidden_dim = shape.hidden_dim as usize;
     let up_n = 2 * hidden_dim;
@@ -318,6 +329,7 @@ fn bench_moe_shape(
         .map(|_| {
             let mut router = create_buffer_with_data::<Metal, _>(&context, &router_weights);
             let mut routed_up_weights = create_buffer_with_data::<Metal, _>(&context, &routed_up_w);
+            let mut up_params = routed_up_params.upload::<Metal>(&context);
             let mut routed_down_weights = create_buffer_with_data::<Metal, _>(&context, &routed_down_w);
             let mut shared_up_weights = shared_up_w.as_ref().map(|w| create_buffer_with_data::<Metal, _>(&context, w));
             let mut shared_down_weights =
@@ -325,6 +337,7 @@ fn bench_moe_shape(
             block_on(kernel.prepare_weights(
                 &mut router,
                 &mut routed_up_weights,
+                &mut up_params.scales,
                 &mut routed_down_weights,
                 shared_up_weights.as_mut(),
                 shared_down_weights.as_mut(),
@@ -337,7 +350,7 @@ fn bench_moe_shape(
                 expert_bias: expert_bias.as_ref().map(|bias| create_buffer_with_data::<Metal, _>(&context, bias)),
                 gate_w: gate_w.as_ref().map(|w| create_buffer_with_data::<Metal, _>(&context, w)),
                 routed_up_w: routed_up_weights,
-                routed_up_params: routed_up_params.upload::<Metal>(&context),
+                routed_up_params: up_params,
                 routed_down_w: routed_down_weights,
                 routed_down_params: routed_down_params.upload::<Metal>(&context),
                 shared_up_w: shared_up_weights,
@@ -382,7 +395,11 @@ fn bench_moe_shape(
     let group_name = format!("Metal/Kernel/Moe/{}", shape.name);
     let mut group = c.benchmark_group(&group_name);
     let batches = [1usize, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+    let widths = std::env::var("TEST_MEASURE_WIDTH").unwrap_or_else(|_| "8".to_string());
     for batch in batches {
+        if quick_verifier && !widths.split(',').any(|v| v.parse() == Ok(batch)) {
+            continue;
+        }
         let input_count = match shape.routing_workload {
             RoutingWorkload::Qwen4 => 64,
             RoutingWorkload::Independent if batch <= 16 => 32,
@@ -414,6 +431,7 @@ fn bench_moe_shape(
                     weights(step % weight_sets.len()),
                     &mut output,
                     batch as u32,
+                    None,
                     expert_ids.subrange_mut(id_range(i)),
                     cb,
                 )
@@ -449,6 +467,29 @@ fn bench_moe_shape(
         let id = BenchmarkId::from_parameter(batch);
         let bench_name = format!("{group_name}/{batch}");
         let mut step = 0usize;
+        if quick_verifier {
+            let mut times = Vec::new();
+            for _ in 0..36 {
+                let mut cb = context.create_command_buffer(Some(&bench_name), None).unwrap();
+                for _ in 0..64 {
+                    encode(step, &mut expert_ids, &mut cb);
+                    step += 1;
+                }
+                let completed = block_on(cb.end_encoding().submit().wait_until_completed()).unwrap();
+                times.push(completed.gpu_execution_time().unwrap().as_secs_f64() * 1e6 / 64.);
+            }
+            let sorted = &mut times[4..];
+            sorted.sort_by(f64::total_cmp);
+            eprintln!(
+                "MOE_GPU_US width {batch} mode {:?} expert count over 64 inputs {} p25 {:.2} median {:.2} p75 {:.2}",
+                std::env::var("UZU_MOE_PAIRS"),
+                distinct_experts,
+                sorted[8],
+                sorted[16],
+                sorted[24]
+            );
+            continue;
+        }
         group.bench_function(id, |b| {
             b.iter_custom(|mut iters| {
                 let mut total = Duration::ZERO;

@@ -16,7 +16,6 @@ use crate::{
             kernel::{
                 GemvMetalKernel, GemvMxuTiledMetalKernel,
                 matmul::{
-                    MatmulOutputWork,
                     gemv::policy::{self, DEFAULT_RESULTS_PER_SIMDGROUP, FP_K_BLOCK},
                     weight_block_k,
                 },
@@ -71,7 +70,16 @@ impl GemvSpecialization {
             policy::quantized_tile(bits, block_k, shape.m, shape.n, bf16_io)
         } else {
             let input_aligned = shape.k.is_multiple_of(FP_K_BLOCK);
-            Some(policy::fp_tile(shape.m, shape.n, shape.k, input_aligned, shape.gathered))
+            static PARALLEL_INJECTION: std::sync::LazyLock<bool> =
+                std::sync::LazyLock::new(|| std::env::var("UZU_PARALLEL_INJECTION").as_deref() == Ok("1"));
+            Some(policy::fp_tile(
+                shape.m,
+                shape.n,
+                shape.k,
+                input_aligned,
+                shape.gathered,
+                bf16_io && weights_data_type == DataType::BF16 && *PARALLEL_INJECTION,
+            ))
         };
         let mut specialization = Self::select_tile(shape, gemm_b_layout, tile?)?;
         specialization.use_w8_fast_path = gemm_b_layout == GemmBLayout::MxuTiled
@@ -124,7 +132,27 @@ impl GemvSpecialization {
         if batched_quantized_tile && (shape.gathered || !input_aligned || symmetric_w4) {
             return None;
         }
-        let output_transform = output_transform_for_tile(shape, tile)?;
+        let output_transform = shape.d_transform;
+        let tile = if output_transform.contains(GemmDTransform::RHT) {
+            if !shape.n.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE) {
+                return None;
+            }
+            if tile.output_row_tile() == HADAMARD_TRANSFORM_BLOCK_SIZE {
+                tile
+            } else if is_quant {
+                policy::GemvTile::quantized_output_tile(
+                    4,
+                    HADAMARD_TRANSFORM_BLOCK_SIZE,
+                    tile.input_row_tile,
+                    tile.reduction_lanes,
+                    tile.group_lanes,
+                )
+            } else {
+                policy::GemvTile::quantized(8, 4, tile.input_row_tile, 32, 1)
+            }
+        } else {
+            tile
+        };
         let specialization = Self {
             b_prologue: shape.b_prologue,
             block_k: weight_block_k(shape.b_bits, shape.b_group_size).unwrap_or(0),
@@ -155,10 +183,6 @@ impl GemvSpecialization {
         self.output_row_tile
     }
 
-    pub fn fuses_rht(&self) -> bool {
-        self.output_transform.contains(GemmDTransform::RHT)
-    }
-
     fn create_pipeline(
         &self,
         context: &MetalContext,
@@ -187,29 +211,6 @@ impl GemvSpecialization {
             self.gemm_b_layout,
             self.full_tile,
         )
-    }
-}
-
-fn output_transform_for_tile(
-    shape: &MatmulShape,
-    tile: policy::GemvTile,
-) -> Option<GemmDTransform> {
-    let transform = shape.d_transform;
-    if !transform.contains(GemmDTransform::RHT) {
-        return Some(transform);
-    }
-    if !shape.n.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE) {
-        return None;
-    }
-
-    let output_rows = tile.output_row_tile();
-    let can_fuse = (tile.k_split == 1 || (shape.is_quant() && tile.input_row_tile == 1))
-        && output_rows >= HADAMARD_TRANSFORM_BLOCK_SIZE
-        && output_rows.is_multiple_of(HADAMARD_TRANSFORM_BLOCK_SIZE);
-    if can_fuse {
-        Some(transform)
-    } else {
-        Some(transform.difference(GemmDTransform::RHT | GemmDTransform::BIAS))
     }
 }
 
@@ -284,7 +285,6 @@ impl GemvKernel {
             impl BufferRef<Backend = Metal>,
         >,
         specialization: GemvSpecialization,
-        output_work: &MatmulOutputWork,
         command_buffer: &mut MetalCommandBufferEncoding,
     ) -> Result<(), MatmulMetalError> {
         let MatmulArguments {
@@ -307,12 +307,6 @@ impl GemvKernel {
         let output_bias = ops.bias;
         let rht_factors = ops.rht_factors;
         let soft_cap = ops.soft_cap;
-        let deferred_factors = rht_factors.filter(|_| !specialization.fuses_rht());
-        let (gemv_bias, gemv_rht_factors) = if deferred_factors.is_some() {
-            (None, None)
-        } else {
-            (output_bias, rht_factors)
-        };
         let MatmulA::FullPrecision {
             values: a,
             offset: a_offset,
@@ -363,8 +357,8 @@ impl GemvKernel {
                 quantized.scales,
                 a,
                 d.reborrow(),
-                gemv_bias,
-                gemv_rht_factors,
+                output_bias,
+                rht_factors,
                 k,
                 n,
                 ab_scale,
@@ -397,8 +391,8 @@ impl GemvKernel {
             biases,
             a,
             d.reborrow(),
-            gemv_bias,
-            gemv_rht_factors,
+            output_bias,
+            rht_factors,
             gather.map(|gather| gather.indices),
             k,
             n,
@@ -415,10 +409,6 @@ impl GemvKernel {
             gather.map(|gather| gather.row_count),
             command_buffer,
         );
-
-        if let Some(factors) = deferred_factors {
-            output_work.apply(d, factors, output_bias, m, n, command_buffer);
-        }
 
         Ok(())
     }

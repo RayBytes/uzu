@@ -2,7 +2,7 @@ use futures::executor::block_on;
 use uzu_engine_macros::uzu_test;
 
 use crate::{
-    backends::common::{Backend, Context},
+    backends::common::{Backend, Context, Kernels, kernel::MapTokenIdsKernel},
     config::{
         embedding::{AnyEmbeddingConfig, tied_embedding::TiedEmbeddingConfig, untied_embedding::UntiedEmbeddingConfig},
         weight_matrix::{
@@ -193,6 +193,67 @@ fn check_order<B: Backend>(tied: bool) {
     assert_eq!(buffer_to_vec::<B, u32>(&context, &tied_winner), [0]);
     assert_eq!(buffer_to_vec::<B, u32>(&context, &masked), [1, 0]);
     assert_eq!(buffer_to_vec::<B, u32>(&context, &penalized), [41]);
+}
+
+#[uzu_test]
+fn weaver_prefix_restores_logical_ids() {
+    fn check<B: Backend>() {
+        let context = create_context::<B>();
+        let rows: Vec<_> = (0..VOCAB).map(|id| (id + 21) % VOCAB).collect();
+        let embedding = load::<B>(&context, Some(&rows), true, Some(&rows)).unwrap();
+        // A packed prefix can name logical tokens well outside its own length.
+        let prefix = &embedding.readout_physical_tokens().unwrap()[..32];
+        let table = create_buffer_with_data::<B, _>(&context, prefix);
+        let ids = create_buffer_with_data::<B, _>(&context, &[0u32, 31, 21, 0]);
+        let mut output = create_buffer_with_data::<B, _>(&context, &[0u32; 4]);
+        let map = <B::Kernels as Kernels>::MapTokenIdsKernel::new(&context).unwrap();
+        let mut cb = context.create_command_buffer(None, None).unwrap();
+        map.encode(&ids, &table, &mut output, 4, 32, &mut cb);
+        submit_command_buffer(cb);
+        assert_eq!(buffer_to_vec::<B, u32>(&context, &output), [43, 10, 0, 43]);
+    }
+    for_each_backend!(|B| check::<B>());
+}
+
+#[uzu_test]
+fn embedding_vocabulary_gather_five_features() {
+    use crate::backends::common::kernel::GatherDraftFeaturesKernel;
+    fn check<B: Backend>() {
+        let context = create_context::<B>();
+        let kernel = <B::Kernels as Kernels>::GatherDraftFeaturesKernel::new(&context).unwrap();
+        for blocks in [1, 129, 256] {
+            let stride = blocks * 4;
+            let layers: Vec<_> = (0..5u32)
+                .map(|layer| (0..7 * stride).map(|i| 0x7f800001u32 ^ (layer << 26) ^ i).collect::<Vec<_>>())
+                .collect();
+            let buffers = layers.iter().map(|src| create_buffer_with_data::<B, _>(&context, src)).collect::<Vec<_>>();
+            let order = [0u32, 6, 4, 5, 4];
+            let indices = create_buffer_with_data::<B, _>(&context, &order);
+            let mut expected = Vec::new();
+            for row in order {
+                for src in &layers {
+                    expected.extend_from_slice(&src[(row * stride) as usize..((row + 1) * stride) as usize]);
+                }
+            }
+            let mut output = create_buffer_with_data::<B, u32>(&context, &vec![0; expected.len()]);
+            let mut cb = context.create_command_buffer(None, None).unwrap();
+            kernel.encode(
+                &buffers[0],
+                &buffers[1],
+                &buffers[2],
+                &buffers[3],
+                &buffers[4],
+                &indices,
+                &mut output,
+                blocks,
+                order.len() as u32 * 5,
+                &mut cb,
+            );
+            submit_command_buffer(cb);
+            assert_eq!(buffer_to_vec::<B, u32>(&context, &output), expected);
+        }
+    }
+    for_each_backend!(|B| check::<B>());
 }
 
 #[uzu_test]

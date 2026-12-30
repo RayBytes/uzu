@@ -39,6 +39,9 @@ impl ProjectionParameters {
                 }
             },
             MoeExpertFormat::MiraiS => unreachable!("trellis experts come from trellis_projection"),
+            MoeExpertFormat::GgufQ5K | MoeExpertFormat::GgufQ6K | MoeExpertFormat::GgufQ8 => {
+                unreachable!("GGUF experts use packed blocks")
+            },
             MoeExpertFormat::Nvfp4 => Self {
                 scales: (0..experts * rows * (cols / 16)).map(|_| rng.random_range(0u8..=126)).collect(),
                 zero_points: None,
